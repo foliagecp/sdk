@@ -3,6 +3,7 @@ package crud
 import (
 	"fmt"
 	"strings"
+	"sync/atomic"
 
 	"github.com/foliagecp/easyjson"
 	lg "github.com/foliagecp/sdk/statefun/logger"
@@ -92,11 +93,14 @@ func getObjectAllTypesBaseAndParents(ctx *sfPlugins.StatefunContextProcessor, ob
 // stale (the type's version != the global version, e.g. while the type model is
 // still moving during a first multi-pack build) does it fall back to the
 // authoritative mediator type.read, which also recomputes and warms the cache.
+var typeParentsReadsByRequest atomic.Int64 // see TypeParentsReadsByRequestForTest
+
 func getTypeResolvedParentTypes(ctx *sfPlugins.StatefunContextProcessor, typeId string) []string {
 	if parents, ok := freshTypeParentTypesFromCache(ctx, typeId); ok {
 		return parents
 	}
 	// Cold/stale: authoritative path — recomputes and warms the inheritance cache.
+	typeParentsReadsByRequest.Add(1)
 	om := sfMediators.OpMsgFromSfReply(ctx.Request(sfPlugins.AutoRequestSelect, "functions.cmdb.api.type.read", makeSequenceFreeParentBasedID(ctx, typeId), injectParentHoldsLocks(ctx, nil), nil))
 	if !om.Data.PathExists("body.cache.parent_types") {
 		return nil

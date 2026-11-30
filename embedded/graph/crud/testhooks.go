@@ -22,6 +22,12 @@ func ObjectTypeCacheSizeForTest() int {
 // request before the type is registered.
 func BuiltInSchemaRunsForTest() int64 { return builtInSchemaRuns.Load() }
 
+// TypeParentsReadsByRequestForTest returns how many times this process has
+// resolved a type's parent types by a type.read request and not from the
+// in-memory cache. A request is what a cold or stale type costs; a link
+// between objects of warm types makes none.
+func TypeParentsReadsByRequestForTest() int64 { return typeParentsReadsByRequest.Load() }
+
 // GraphKeyMutexEntriesForTest returns the live entry count of the package-
 // global graph per-key mutex. On a quiesced runtime this must be zero.
 func GraphKeyMutexEntriesForTest() int {

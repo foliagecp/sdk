@@ -29,9 +29,15 @@ import (
 // The fix (getObjectAllTypesBaseAndParents -> getTypeResolvedParentTypes reads
 // body.cache.parent_types straight from the in-memory cache once warm, with no
 // mediator round-trip) removes that per-link serialization. This test asserts
-// that, once the type model is warm, a supertype link costs about the same as a
-// plain link under concurrency. It FAILS on the unfixed code (ratio ~20x) and
+// what the fix is: once the type model is warm, a supertype link asks no type
+// for its parents. It FAILS on the unfixed code (two requests per link) and
 // passes on the fixed code.
+//
+// It used to assert the consequence instead — the median time of a supertype
+// link under 6x that of a plain one. The two cost different amounts of CPU, so
+// the ratio of their times is a property of the host as much as of the code:
+// under the race detector on half a CPU the fixed code measured 6.2x. The
+// ratio is still logged.
 type SuperTypeLinkPerfTestSuite struct {
 	test.StatefunTestSuite
 }
@@ -130,20 +136,23 @@ func (s *SuperTypeLinkPerfTestSuite) Test_SuperTypeLinkDoesNotSerializePerLink()
 	plainP50 := s.measureP50(conc, n, func(i int) error {
 		return cmdb.ObjectsLinkUpdate("root", pID(i), nil, body, true, "plain"+pID(i))
 	})
+	readsBefore := crud.TypeParentsReadsByRequestForTest()
 	superP50 := s.measureP50(conc, n, func(i int) error {
 		return cmdb.ObjectsLinkSuperTypeUpdate("root", sID(i), "i_src", "i_dst", sID(i), nil, body, true)
 	})
+	reads := crud.TypeParentsReadsByRequestForTest() - readsBefore
 
-	ratio := float64(superP50) / float64(plainP50)
-	s.T().Logf("warm cross-pack link cost @ concurrency=%d, n=%d: plain p50=%v, supertype p50=%v, ratio=%.1fx",
-		conc, n, plainP50.Round(time.Microsecond), superP50.Round(time.Microsecond), ratio)
+	s.T().Logf("warm cross-pack links @ concurrency=%d, n=%d: plain p50=%v, supertype p50=%v, ratio=%.1fx; "+
+		"parent types resolved by request: %d",
+		conc, n, plainP50.Round(time.Microsecond), superP50.Round(time.Microsecond),
+		float64(superP50)/float64(plainP50), reads)
 
-	// Unfixed code serialises every supertype link on the shared endpoint
-	// types' per-id workers => ~20x a plain link and growing with concurrency.
-	// The cache fix brings it next to a plain link (~1-3x). The 6x bound fails
-	// loudly on the regression while tolerating measurement noise.
-	s.Less(ratio, 6.0,
-		fmt.Sprintf("supertype link is %.1fx a plain link once warm — the per-link inheritance "+
-			"resolution is serialising on the shared types (getObjectAllTypesBaseAndParents); "+
-			"expected it to read parent_types from the in-memory cache", ratio))
+	// Unfixed code resolves both endpoints of every link by a request to their
+	// type: 2*n of them, queued on the per-id workers of the same two types.
+	// Warm, the fixed code makes none. The bound leaves room for a stray one
+	// from a runtime an earlier test of the package is still stopping — the
+	// count is the process's — and none for one per link.
+	s.Less(reads, int64(n/10),
+		"a supertype link between objects of warm types resolved parent types by a type.read request "+
+			"(getTypeResolvedParentTypes): %d requests for %d links; every link then queues on the shared types", reads, n)
 }
