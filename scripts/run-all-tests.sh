@@ -128,6 +128,16 @@ accept_report() {
     | awk -F'\t' '{ printf "     slowest: %7.0fs  %s\n", $1, $2 }'
 }
 
+# accept_print_summary prints every finished part of an acceptance run.
+accept_print_summary() {
+  echo "=================================================================="
+  echo "Acceptance: Go rounds (${accept_passed} of ${ACCEPT_ROUNDS} race rounds passed)"
+  for line in "${accept_summary[@]}"; do
+    echo "  ${line}"
+    accept_report "${line##* }"
+  done
+}
+
 fail=0
 
 # sweep_systest_leftovers removes containers/volumes surviving an interrupted
@@ -161,18 +171,26 @@ if [ "$ACCEPTANCE" -eq 1 ]; then
   echo "=================================================================="
   sweep_systest_leftovers
 
+  # Ctrl-C ends the whole run. Left to itself the shell goes on to the next
+  # round when the interrupted command exits on its own, as docker does.
+  accept_interrupted=0
+  trap 'accept_interrupted=1' INT TERM
+
+  accept_passed=0
   accept_log="${accept_dir}/plain.log"
   echo ">> acceptance: Go tests without the race detector"
   go test -timeout "$GO_TEST_TIMEOUT" -p 1 -count=1 ./... 2>&1 | tee "$accept_log"
   if [ "${PIPESTATUS[0]}" -eq 0 ]; then
     accept_summary+=("PASS  plain          ${accept_log}")
+  elif [ "$accept_interrupted" -eq 1 ]; then
+    accept_summary+=("STOP  plain          ${accept_log}")
   else
     accept_summary+=("FAIL  plain          ${accept_log}")
     fail=1
   fi
 
-  accept_passed=0
   for round in $(seq 1 "$ACCEPT_ROUNDS"); do
+    [ "$accept_interrupted" -eq 0 ] || break
     accept_log="${accept_dir}/race-${round}.log"
     echo "------------------------------------------------------------------"
     echo ">> acceptance: race round ${round} of ${ACCEPT_ROUNDS}"
@@ -181,11 +199,22 @@ if [ "$ACCEPTANCE" -eq 1 ]; then
     if [ "${PIPESTATUS[0]}" -eq 0 ]; then
       accept_summary+=("PASS  race round ${round}   ${accept_log}")
       accept_passed=$((accept_passed + 1))
+    elif [ "$accept_interrupted" -eq 1 ]; then
+      accept_summary+=("STOP  race round ${round}   ${accept_log}")
     else
       accept_summary+=("FAIL  race round ${round}   ${accept_log}")
       fail=1
     fi
   done
+  trap - INT TERM
+
+  if [ "$accept_interrupted" -eq 1 ]; then
+    accept_print_summary
+    echo "=================================================================="
+    echo "INTERRUPTED: the acceptance run was stopped before its end"
+    echo "=================================================================="
+    exit 130
+  fi
 fi
 
 if [ "$SYSTEM_ONLY" -eq 0 ] && [ "$ACCEPTANCE" -eq 0 ]; then
@@ -275,12 +304,7 @@ if [ "$GO_ONLY" -eq 0 ]; then
 fi
 
 if [ "$ACCEPTANCE" -eq 1 ]; then
-  echo "=================================================================="
-  echo "Acceptance: Go rounds (${accept_passed} of ${ACCEPT_ROUNDS} race rounds passed)"
-  for line in "${accept_summary[@]}"; do
-    echo "  ${line}"
-    accept_report "${line##* }"
-  done
+  accept_print_summary
 fi
 
 echo "=================================================================="

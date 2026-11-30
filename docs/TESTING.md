@@ -172,10 +172,15 @@ The acceptance run puts the workstation in that host's place:
 The quota is right when a round is as slow here as on the acceptance host. The
 measure is `embedded/graph/crud`: about 200 seconds under the race detector on
 an idle workstation, 530 to 600 on the host that turned v0.5.11 down. A quota
-of 2 CPU left it at 215 to 230 on a workstation, which is no load at all; the
-"slowest" lines at the end of the run say where a given quota puts it.
+of 2 CPU left it at 215 to 230 on a workstation, which is no load at all. On
+1 CPU it did not finish in 30 minutes, and the goroutine dump of that run held
+6295 worker pool managers left behind by runtimes the tests had stopped, a
+fifth of them queued on the metrics registry. They are stopped with their
+runtime now. The "slowest" lines at the end of the run say where a given quota
+puts the package.
 
-A failed round does not stop the next one. The run ends with a line per round:
+A failed round does not stop the next one; Ctrl-C stops the run and prints
+what was finished. The run ends with a line per round:
 what failed in it and the three packages that took longest, to show how far the
 round was from the package timeout. Every round's log is kept and its path
 printed. It needs Docker, on Linux as well as on macOS.
