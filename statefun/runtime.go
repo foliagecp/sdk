@@ -77,6 +77,11 @@ type Runtime struct {
 	functionsStopCh              chan struct{}
 	wg                           sync.WaitGroup
 	afterStartFunctionsWaitGroup sync.WaitGroup
+	// afterStartMu orders the launch of an after-start goroutine against the
+	// graceful shutdown that waits for them; afterStartClosed is set once that
+	// wait has begun. See goAfterStart.
+	afterStartMu     sync.Mutex
+	afterStartClosed bool
 
 	// Runtime-lock refresh observability: the latency of the last successful
 	// attempt and how many attempts have failed. See recordLockRefreshLatency.
@@ -568,6 +573,11 @@ func (r *Runtime) gracefulShutdown(ctx context.Context) {
 		timeout := time.NewTimer(10 * time.Second)
 		defer timeout.Stop()
 
+		// From here on no after-start goroutine is launched (goAfterStart).
+		r.afterStartMu.Lock()
+		r.afterStartClosed = true
+		r.afterStartMu.Unlock()
+
 		done := make(chan struct{}, 1)
 		go func() {
 			r.afterStartFunctionsWaitGroup.Wait()
@@ -959,15 +969,14 @@ func (r *Runtime) dropAllFunctionPendingTasks() {
 func (r *Runtime) runAfterStartFunctions(ctx context.Context) {
 	for _, fnWithMode := range r.onAfterStartFunctionsWithMode {
 		if fnWithMode.async {
-			r.afterStartFunctionsWaitGroup.Add(1)
-			go func(f OnAfterStartFunction) {
-				defer r.afterStartFunctionsWaitGroup.Done()
+			f := fnWithMode.f
+			r.goAfterStart(func() {
 				system.GlobalPrometrics.GetRoutinesCounter().Started("runtime_onAfterStart")
 				defer system.GlobalPrometrics.GetRoutinesCounter().Stopped("runtime_onAfterStart")
 				if err := f(ctx, r); err != nil {
 					lg.Logf(lg.ErrorLevel, "OnAfterStartFunction error: %v", err)
 				}
-			}(fnWithMode.f)
+			})
 		} else {
 			if err := fnWithMode.f(ctx, r); err != nil {
 				lg.Logf(lg.ErrorLevel, "OnAfterStartFunction error: %v", err)
@@ -988,13 +997,34 @@ func (r *Runtime) runAfterStartFunctions(ctx context.Context) {
 	// lock, and a request waiting on a graph nobody serves yet would hold that
 	// tick for the whole timeout — long enough to lose the lock and flip the
 	// instance to passive.
-	r.afterStartFunctionsWaitGroup.Add(1)
-	go func() {
-		defer r.afterStartFunctionsWaitGroup.Done()
+	r.goAfterStart(func() {
 		system.GlobalPrometrics.GetRoutinesCounter().Started("runtime_pullProtectedBodyFields")
 		defer system.GlobalPrometrics.GetRoutinesCounter().Stopped("runtime_pullProtectedBodyFields")
 		r.pullProtectedBodyFields(ctx)
+	})
+}
+
+// goAfterStart runs f in a goroutine that a graceful shutdown waits for, and
+// reports whether it did. It does not once that wait has begun.
+//
+// The count used to be raised here with nothing ordering it against the wait:
+// a shutdown arriving while the after-start functions were being launched
+// could find the count at zero and go on without the goroutine launched a
+// moment later — a WaitGroup used the way its contract forbids, which the race
+// detector reports. Now the two are ordered by afterStartMu, and what would
+// start after the wait is not started: its context is cancelled by then.
+func (r *Runtime) goAfterStart(f func()) bool {
+	r.afterStartMu.Lock()
+	defer r.afterStartMu.Unlock()
+	if r.afterStartClosed {
+		return false
+	}
+	r.afterStartFunctionsWaitGroup.Add(1)
+	go func() {
+		defer r.afterStartFunctionsWaitGroup.Done()
+		f()
 	}()
+	return true
 }
 
 // pullProtectedBodyFields reads the graph's protected-field policy once, at

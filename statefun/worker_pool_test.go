@@ -177,3 +177,38 @@ func Test_WorkerPool_StopNonBlockingUnderStuckHandler_116(t *testing.T) {
 	require.Truef(t, wp != wp2, "ensureWorkerPool must replace a stopped pool with a new instance")
 	require.False(t, wp2.IsStopped(), "recreated pool must be live")
 }
+
+// A graceful shutdown waits for the goroutines the after-start functions were
+// launched in, and takes no more of them once it has begun to wait.
+func Test_Runtime_AfterStartGoroutinesAndTheShutdownWait(t *testing.T) {
+	rt := &Runtime{}
+
+	release := make(chan struct{})
+	require.True(t, rt.goAfterStart(func() { <-release }), "nothing is stopping yet")
+
+	rt.afterStartMu.Lock()
+	rt.afterStartClosed = true
+	rt.afterStartMu.Unlock()
+	waited := make(chan struct{})
+	go func() {
+		rt.afterStartFunctionsWaitGroup.Wait()
+		close(waited)
+	}()
+
+	ran := make(chan struct{})
+	require.False(t, rt.goAfterStart(func() { close(ran) }), "launched after the shutdown began to wait")
+	select {
+	case <-waited:
+		t.Fatal("the shutdown did not wait for the goroutine launched before it")
+	case <-ran:
+		t.Fatal("a goroutine ran that was not to be launched")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case <-waited:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the shutdown is still waiting for a goroutine that has ended")
+	}
+}

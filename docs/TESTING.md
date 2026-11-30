@@ -176,8 +176,8 @@ of 2 CPU left it at 215 to 230 on a workstation, which is no load at all. On
 1 CPU it did not finish in 30 minutes, and the goroutine dump of that run held
 6295 worker pool managers left behind by runtimes the tests had stopped, a
 fifth of them queued on the metrics registry. They are stopped with their
-runtime now. The "slowest" lines at the end of the run say where a given quota
-puts the package.
+runtime now, and the package takes about 260 seconds on 1 CPU. The "slowest"
+lines at the end of the run say where a given quota puts the package.
 
 A failed round does not stop the next one; Ctrl-C stops the run and prints
 what was finished. The run ends with a line per round:
