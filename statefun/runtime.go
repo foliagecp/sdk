@@ -395,6 +395,14 @@ func (r *Runtime) Start(ctx context.Context, cacheConfig *cache.Config) error {
 		logger.Info(ctx, "Timed out waiting WG for runtime to finish")
 	}
 
+	// Stop the worker pools. Nothing did on this path: a pool was stopped only
+	// when its runtime went passive, so a runtime that was shut down left the
+	// manager of every function type running, awake once a second to publish
+	// its gauges. One runtime per process never showed it. A process that
+	// starts and stops runtimes one after another kept them all — a package of
+	// tests ends up with thousands, queued on the metrics registry.
+	r.stopFunctionWorkerPools()
+
 	// Release the runtime's NATS connection. It is opened with MaxReconnect=-1
 	// (infinite); if left open after the runtime has stopped it spins forever in
 	// a reconnect loop the moment the server goes away, leaking every
@@ -912,6 +920,18 @@ func (r *Runtime) stopFunctionSubscriptions(ctx context.Context) {
 	for _, ft := range r.registeredFunctionTypes {
 		ft.stopSignalSubscription()
 		ft.stopRequestSubscription()
+	}
+}
+
+// stopFunctionWorkerPools stops the pool of every registered function type.
+// It does not wait: handlers still running finish on their own (SFWorkerPool.Stop).
+func (r *Runtime) stopFunctionWorkerPools() {
+	r.ftMu.RLock()
+	defer r.ftMu.RUnlock()
+	for _, ft := range r.registeredFunctionTypes {
+		if wp := ft.sfWorkerPool.Load(); wp != nil {
+			wp.Stop()
+		}
 	}
 }
 

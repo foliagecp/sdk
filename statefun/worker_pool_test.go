@@ -81,6 +81,48 @@ func startWorkerPoolTestRuntime(t *testing.T, register func(rt *Runtime)) (*Runt
 	return rt, srv
 }
 
+// A runtime that has stopped leaves no worker pool running, however it was
+// stopped. A pool's manager wakes once a second for as long as it lives; one
+// left behind per function type of every runtime a process has run is what a
+// package of tests slowed down on, the later the test the more.
+func Test_WorkerPool_StoppedWhenTheRuntimeStops(t *testing.T) {
+	for _, mode := range []struct {
+		name      string
+		emergency bool
+	}{{"graceful", false}, {"emergency", true}} {
+		t.Run(mode.name, func(t *testing.T) {
+			noop := func(_ sfPlugins.StatefunExecutor, _ *sfPlugins.StatefunContextProcessor) {}
+			var fts []*FunctionType
+			rt, srv := startWorkerPoolTestRuntime(t, func(rt *Runtime) {
+				for _, name := range []string{"test.wp.stop.a", "test.wp.stop.b", "test.wp.stop.c"} {
+					cfg := *NewFunctionTypeConfig().SetAllowedSignalProviders(sfPlugins.AutoSignalSelect)
+					fts = append(fts, NewFunctionType(rt, name, noop, cfg))
+				}
+			})
+			defer srv.Shutdown()
+
+			pools := make([]*SFWorkerPool, 0, len(fts))
+			for _, ft := range fts {
+				wp := ft.sfWorkerPool.Load()
+				require.NotNil(t, wp)
+				require.Falsef(t, wp.IsStopped(), "the pool of %s serves while the runtime runs", ft.name)
+				pools = append(pools, wp)
+			}
+
+			rt.Shutdown(mode.emergency)
+
+			require.Eventually(t, func() bool {
+				for i, ft := range fts {
+					if ft.sfWorkerPool.Load() != pools[i] || !pools[i].IsStopped() {
+						return false
+					}
+				}
+				return true
+			}, 30*time.Second, 10*time.Millisecond, "the runtime stopped and left a worker pool running")
+		})
+	}
+}
+
 func Test_WorkerPool_StopNonBlockingUnderStuckHandler_116(t *testing.T) {
 	running := make(chan struct{})
 	release := make(chan struct{})
