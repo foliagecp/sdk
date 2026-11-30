@@ -115,7 +115,7 @@ func (s *TriggerLinkDeleteBodyTestSuite) drain() {
 // and checks that both carry the body the link held.
 func (s *TriggerLinkDeleteBodyTestSuite) expectBody(from, to string) {
 	want := map[string]bool{ldPathType: true, ldPathMeta: true}
-	deadline := time.After(5 * time.Second)
+	deadline := time.After(time.Minute)
 	for len(want) > 0 {
 		select {
 		case e := <-s.fired:

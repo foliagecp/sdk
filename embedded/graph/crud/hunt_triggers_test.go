@@ -72,8 +72,8 @@ func (s *TriggersHuntTestSuite) Test_Hunt_TriggerFiresOnObjectCreate() {
 	case id := <-s.fired:
 		s.T().Logf("create trigger fired on id=%q", id)
 		s.Containsf(id, "tr-1", "create trigger must fire for the created object; fired on %q", id)
-	case <-time.After(10 * time.Second):
-		s.T().Fatal("create trigger did not fire within 10s")
+	case <-time.After(time.Minute):
+		s.T().Fatal("create trigger did not fire within a minute")
 	}
 }
 

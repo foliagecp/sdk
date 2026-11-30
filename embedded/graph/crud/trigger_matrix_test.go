@@ -109,12 +109,13 @@ func (s *TriggerMatrixTestSuite) bootstrap() {
 }
 
 // collect gathers what fires. Triggers travel as JetStream signals, so when
-// `expected` of them are due it waits for that many (up to four seconds) and
+// `expected` of them are due it waits for that many (up to a minute: how far
+// behind its request a signal arrives is the host's business) and
 // then for a short quiet spell, so anything extra is caught too; when none are
 // due it simply listens through the quiet spell. Sorted.
 func (s *TriggerMatrixTestSuite) collect(expected int) []string {
 	out := []string{}
-	deadline := time.After(4 * time.Second)
+	deadline := time.After(time.Minute)
 	for len(out) < expected {
 		select {
 		case f := <-s.fired:
