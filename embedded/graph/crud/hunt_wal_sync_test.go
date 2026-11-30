@@ -70,6 +70,10 @@ func Test_Hunt_WAL_SecondRuntimeSyncsState(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		go func() { _ = rt.Start(ctx, cache.NewCacheConfig("waldom_cache")) }()
+		// Cancelling the context of Start does not stop a started runtime: it
+		// went on for the rest of the package, asking a broker that was gone
+		// for its lock every five seconds.
+		t.Cleanup(func() { rt.Shutdown(true) })
 		return rt, cancel
 	}
 

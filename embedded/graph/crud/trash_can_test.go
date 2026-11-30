@@ -82,6 +82,18 @@ func (s *TrashCanTestSuite) trashEdgeBody(id string) *easyjson.JSON {
 	return easyjson.NewJSONNull().GetPtr()
 }
 
+// parkedLongAgo moves the time a parked object was parked at into the past.
+func (s *TrashCanTestSuite) parkedLongAgo(id string, ago time.Duration) {
+	key := fmt.Sprintf(crud.OutLinkBodyKeyPrefPattern+crud.KeySuff1Pattern,
+		s.SetThisDomainPreffix(crud.BUILT_IN_TRASH_CAN), id)
+	body, err := s.Runtime().Domain.Cache().GetValueJSON(key)
+	s.Require().NoError(err, "the object is not parked")
+	parkedAt := int64(body.GetByPath("deleted_at").AsNumericDefault(0))
+	s.Require().Positive(parkedAt, "the parking carries no time")
+	body.SetByPath("deleted_at", easyjson.NewJSON(parkedAt-ago.Nanoseconds()))
+	s.Require().True(s.Runtime().Domain.Cache().SetValueJSON(key, body, true, -1))
+}
+
 func (s *TrashCanTestSuite) readBody(id string) easyjson.JSON {
 	res, err := s.cmdb.ObjectRead(id)
 	s.Require().NoError(err)
@@ -248,11 +260,15 @@ func (s *TrashCanTestSuite) Test_RestoreUnderDifferentType_WarnsButRestores() {
 // Retention AGE: a parked object older than OBJECT_TRASH_CAN_MAX_AGE_SEC is
 // physically evicted, while a freshly parked one survives — the count cap is
 // left wide open so only the age dimension can be responsible.
+//
+// The two ages are an hour apart and the retention period lies between them.
+// They used to be 250 ms apart with a period of 150 ms, and on a slow host the
+// pass came to the fresh object more than 150 ms after it was parked.
 func (s *TrashCanTestSuite) Test_RetentionAge_EvictsExpired() {
 	crud.SetTrashCanWakeDebounceForTest(10 * time.Millisecond) // before StartRuntime
 	defer crud.SetTrashCanWakeDebounceForTest(time.Second)
 	s.boot()
-	crud.SetTrashCanMaxAgeForTest(150 * time.Millisecond)
+	crud.SetTrashCanMaxAgeForTest(30 * time.Minute)
 	defer crud.SetTrashCanMaxAgeForTest(7 * 24 * time.Hour)
 
 	s.NoError(s.cmdb.TypeCreate("tc_t"))
@@ -261,7 +277,7 @@ func (s *TrashCanTestSuite) Test_RetentionAge_EvictsExpired() {
 	s.NoError(s.cmdb.ObjectCreate("tage_trigger", "tc_t", easyjson.NewJSONObject()))
 
 	s.NoError(s.cmdb.ObjectDelete("tage_old")) // will age out
-	time.Sleep(250 * time.Millisecond)
+	s.parkedLongAgo("tage_old", time.Hour)
 	s.NoError(s.cmdb.ObjectDelete("tage_new")) // fresh
 
 	// Any parking WAKES the retention pass (it does not run it inline — that is

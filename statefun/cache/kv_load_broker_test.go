@@ -26,6 +26,10 @@ import (
 	"github.com/testcontainers/testcontainers-go/wait"
 )
 
+// brokerWait is what filling a bucket, loading it and purging its markers are
+// each given.
+const brokerWait = 5 * time.Minute
+
 func newBrokerKV(t *testing.T) (nats.JetStreamContext, *nats.Conn) {
 	t.Helper()
 	if system.GlobalPrometrics == nil {
@@ -70,6 +74,10 @@ func newBrokerKV(t *testing.T) (nats.JetStreamContext, *nats.Conn) {
 //
 // The failure it guards against was a race, met in two to four rounds of this
 // size; the rounds are few enough to stay quick and enough to meet it.
+//
+// What the load is given is not what is measured. The failure was a load that
+// never finished; a load that does finish took 30 seconds and more on one CPU
+// under the race detector, which was the whole of the old limit.
 func Test_Load_SecondLoadFinishesWithMarkersQueued(t *testing.T) {
 	const (
 		rounds = 6
@@ -100,7 +108,7 @@ func Test_Load_SecondLoadFinishesWithMarkersQueued(t *testing.T) {
 		}
 		select {
 		case <-js.PublishAsyncComplete():
-		case <-time.After(2 * time.Minute):
+		case <-time.After(brokerWait):
 			t.Fatalf("round %d: the bucket was not filled in time", round)
 		}
 
@@ -108,7 +116,7 @@ func Test_Load_SecondLoadFinishesWithMarkersQueued(t *testing.T) {
 		cs, err := NewCacheStore(ctx, NewCacheConfig(bucket), js, kvs)
 		require.NoError(t, err)
 
-		reload, stop := context.WithTimeout(ctx, 30*time.Second)
+		reload, stop := context.WithTimeout(ctx, brokerWait)
 		started := time.Now()
 		err = cs.RehydrateFromKV(reload)
 		stop()
@@ -118,7 +126,7 @@ func Test_Load_SecondLoadFinishesWithMarkersQueued(t *testing.T) {
 			require.Equalf(t, i%step != 0, cs.Exists(key(i)), "round %d: key %s after the second load", round, key(i))
 		}
 		if round == rounds-1 {
-			waitPurged(t, cs, 2*time.Minute)
+			waitPurged(t, cs, brokerWait)
 			require.EqualValues(t, keys-(keys+step-1)/step, streamMsgs(t, js, kvs), "only the live keys may be left in the stream")
 		}
 
