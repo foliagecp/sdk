@@ -33,17 +33,19 @@ func TestImportBuiltInSchemaTestSuite(t *testing.T) {
 	suite.Run(t, new(ImportBuiltInSchemaTestSuite))
 }
 
+// boot starts the runtime and waits until its built-in schema is whole.
+//
+// The schema is prepared after the start, request by request, and these tests
+// both read it and import over it. They used to wait for the `trash-can`
+// vertex, which is there one request before `trash-can` is registered as a
+// type: a test that looked in between found the type unregistered.
 func (s *ImportBuiltInSchemaTestSuite) boot() {
 	crud.RegisterAllFunctionTypes(s.Runtime())
 	debug.RegisterAllFunctionTypes(s.Runtime())
+	prepared := crud.BuiltInSchemaRunsForTest()
 	s.NoError(s.StartRuntime())
-	deadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := s.CacheValue(crud.BUILT_IN_TRASH_CAN); err == nil {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	s.Require().Eventually(func() bool { return crud.BuiltInSchemaRunsForTest() > prepared },
+		time.Minute, 5*time.Millisecond, "the built-in schema was not prepared after the start")
 	dbc, err := db.NewDBSyncClientFromRequestFunction(s.Runtime().Request)
 	s.NoError(err)
 	s.cmdb, s.graph = dbc.CMDB, dbc.Graph

@@ -25,6 +25,7 @@ package crud
 
 import (
 	"sync"
+	"sync/atomic"
 
 	"github.com/foliagecp/easyjson"
 	sfMediators "github.com/foliagecp/sdk/statefun/mediator"
@@ -191,7 +192,15 @@ func EnsureBuiltInSchema(request sfPlugins.SFRequestFunc, domain sfPlugins.Domai
 		publishProtectedBodyFields(request, domain, protectedBodyFields)
 	}
 	LoadProtectedBodyFieldsFromGraph(request, domain)
+	builtInSchemaRuns.Add(1)
 }
+
+// builtInSchemaRuns counts the runs of EnsureBuiltInSchema that have reached
+// their end. The schema is written by a dozen separate requests after the
+// runtime has started, and nothing in the graph says that the last of them is
+// done: a vertex of the skeleton is there long before its registration is.
+// Tests wait on this count instead of on a vertex (BuiltInSchemaRunsForTest).
+var builtInSchemaRuns atomic.Int64
 
 // PurgeSchemaCaches drops every in-process cache derived from the graph's
 // schema — object types, type-to-type link types, trigger sections, name

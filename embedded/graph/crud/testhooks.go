@@ -15,6 +15,13 @@ func ObjectTypeCacheSizeForTest() int {
 	return n
 }
 
+// BuiltInSchemaRunsForTest returns how many times EnsureBuiltInSchema has run
+// to its end in this process. A test takes it before it starts a runtime and
+// waits for it to grow: only then is the whole built-in schema in the graph.
+// Waiting for one of its vertices is not enough — a type's vertex appears one
+// request before the type is registered.
+func BuiltInSchemaRunsForTest() int64 { return builtInSchemaRuns.Load() }
+
 // GraphKeyMutexEntriesForTest returns the live entry count of the package-
 // global graph per-key mutex. On a quiesced runtime this must be zero.
 func GraphKeyMutexEntriesForTest() int {
