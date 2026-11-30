@@ -41,6 +41,9 @@ type LinkBodyLossTestSuite struct {
 	dbc db.DBSyncClient
 }
 
+// kvWait is what the drain into KV and the reload from it are each given.
+const kvWait = 10 * time.Minute
+
 func TestLinkBodyLossTestSuite(t *testing.T) {
 	suite.Run(t, new(LinkBodyLossTestSuite))
 }
@@ -153,10 +156,23 @@ func (s *LinkBodyLossTestSuite) Test_MassParallelLinkUpsert_KeepsEveryLinkBody()
 	_, bodyGone2, _ := missing("in memory after the second pass")
 
 	// And what the WAL carried: drain, reload from KV alone, look again.
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	//
+	// Each of the two waits has a time of its own, and a long one: neither is
+	// what this test measures. They used to share 120 seconds, and on a loaded
+	// machine the reload alone takes most of that — the broker hands a bucket
+	// of this size over in bursts when it is short of CPU, a minute where an
+	// idle machine needs a second, in this version and the ones before it. A
+	// wait that is over its time says which one and how far it got.
+	drainStarted := time.Now()
+	s.Require().NoError(dm.WaitForKVCaughtUp(context.Background(), kvWait), "the writes did not reach KV")
+	s.T().Logf("KV caught up in %s", time.Since(drainStarted).Round(time.Millisecond))
+
+	reloadStarted := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), kvWait)
 	defer cancel()
-	s.Require().NoError(dm.WaitForKVCaughtUp(ctx, 120*time.Second))
-	s.Require().NoError(c.RehydrateFromKV(ctx))
+	err := c.RehydrateFromKV(ctx)
+	s.T().Logf("reload from KV took %s", time.Since(reloadStarted).Round(time.Millisecond))
+	s.Require().NoError(err, "the cache was not reloaded from KV")
 	_, bodyGoneKV, _ := missing("after reloading from KV")
 
 	s.Emptyf(bodyGone, "links lost their body in memory: %v", firstFew(bodyGone))
