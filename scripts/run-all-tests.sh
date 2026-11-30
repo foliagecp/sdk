@@ -14,8 +14,15 @@
 # Usage:
 #   scripts/run-all-tests.sh [--race] [--coverage] [--quick] [--go-only]
 #                            [--system-only] [--cache-mode MODE]
+#   scripts/run-all-tests.sh --acceptance[=ROUNDS] [--go-only] [--cache-mode MODE]
 #
 #   --race        race-check Go tests and containerized recovery regressions
+#   --acceptance  the run a release is accepted on: the Go tests once as they
+#                 are, then ROUNDS times (3 by default) under the race detector
+#                 in Linux on a CPU quota, as on a loaded acceptance host, then
+#                 the system tests race-checked. No round stops the next one;
+#                 the run ends with what failed in which round. Needs Docker.
+#                 See docs/TESTING.md "Acceptance run".
 #   --coverage    write a merged coverage profile (coverage.out) over ./...
 #   --quick       run Go packages in parallel (fast, but embedded-NATS suites
 #                 may flake under contention; default is serial for reliability)
@@ -25,6 +32,13 @@
 #                 run: tree, records, zstd or zstd-dict. Defaults to whatever
 #                 the SDK ships as its default, and applies to everything the
 #                 run starts, containers included.
+#
+# Environment:
+#   SDK_TEST_TIMEOUT      what one package's tests may take (30m). go test's own
+#                         default is 10 minutes, which the two largest packages
+#                         leave under the race detector on a loaded machine.
+#   SDK_ACCEPT_CPUS       the CPU quota of an acceptance round (2)
+#   SDK_ACCEPT_GOMAXPROCS GOMAXPROCS of an acceptance round (4)
 #
 set -uo pipefail
 
@@ -37,25 +51,39 @@ PARALLEL="-p 1"      # serial packages by default: embedded-NATS suites contend 
 GO_ONLY=0
 SYSTEM_ONLY=0
 CACHE_MODE_ARG=""
+ACCEPTANCE=0
+ACCEPT_ROUNDS=3
+GO_TEST_TIMEOUT="${SDK_TEST_TIMEOUT:-30m}"
 
 ARGS=("$@")
 for i in "${!ARGS[@]}"; do
   arg="${ARGS[$i]}"
   case "$arg" in
     --race)        RACE="-race" ;;
+    --acceptance)   ACCEPTANCE=1; RACE="-race" ;;
+    --acceptance=*) ACCEPTANCE=1; RACE="-race"; ACCEPT_ROUNDS="${arg#*=}" ;;
     --coverage)    COVER="-coverprofile=coverage.out -coverpkg=./..." ;;
     --quick)       PARALLEL="" ;;
     --go-only)     GO_ONLY=1 ;;
     --system-only) SYSTEM_ONLY=1 ;;
     --cache-mode)  CACHE_MODE_ARG="${ARGS[$((i+1))]:-}" ;;
     --cache-mode=*) CACHE_MODE_ARG="${arg#*=}" ;;
-    -h|--help)     sed -n '2,27p' "$SELF"; exit 0 ;;
+    -h|--help)     sed -n '2,41p' "$SELF"; exit 0 ;;
     *)
       # the value of --cache-mode, already consumed above
       [ "$i" -gt 0 ] && [ "${ARGS[$((i-1))]}" = "--cache-mode" ] && continue
       echo "unknown flag: $arg (see --help)"; exit 2 ;;
   esac
 done
+
+if [ "$ACCEPTANCE" -eq 1 ]; then
+  case "$ACCEPT_ROUNDS" in
+    ''|*[!0-9]*|0) echo "--acceptance takes a number of rounds, 1 or more: got '${ACCEPT_ROUNDS}'"; exit 2 ;;
+  esac
+  if [ "$SYSTEM_ONLY" -eq 1 ] || [ -n "$COVER" ] || [ -z "$PARALLEL" ]; then
+    echo "--acceptance runs the whole of it its own way: it does not combine with --system-only, --coverage or --quick"; exit 2
+  fi
+fi
 
 # shellcheck source=_lib/cache-mode.sh
 source "$(dirname "$SELF")/_lib/cache-mode.sh"
@@ -72,10 +100,32 @@ export SDK_TEST_RACE
 run_go_tests() {
   if [ -n "$RACE" ] && [ "$(uname -s)" = Darwin ]; then
     source scripts/_lib/linux-go-test.sh
-    SDK_TEST_DOCKER_ACCESS=1 SDK_TEST_SOURCE_MODE=rw sdk_go_test_in_linux "$@"
+    SDK_TEST_DOCKER_ACCESS=1 SDK_TEST_SOURCE_MODE=rw sdk_go_test_in_linux -timeout "$GO_TEST_TIMEOUT" "$@"
   else
-    go test "$@"
+    go test -timeout "$GO_TEST_TIMEOUT" "$@"
   fi
+}
+
+# An acceptance round: the Go tests under the race detector, in Linux whatever
+# the host, on a CPU quota. A release is accepted on a host that is doing other
+# work, and that is where the limits written into tests were found too short:
+# a run on an idle workstation passes over them every time. The quota makes
+# this machine that host. GOMAXPROCS stays above it on purpose — more runnable
+# goroutines than CPU is what a busy host looks like from inside.
+run_acceptance_round() {
+  source scripts/_lib/linux-go-test.sh
+  SDK_TEST_DOCKER_ACCESS=1 SDK_TEST_SOURCE_MODE=rw \
+    SDK_TEST_DOCKER_CPUS="${SDK_ACCEPT_CPUS:-2}" SDK_TEST_GOMAXPROCS="${SDK_ACCEPT_GOMAXPROCS:-4}" \
+    sdk_go_test_in_linux -timeout "$GO_TEST_TIMEOUT" -p 1 -count=1 -race ./...
+}
+
+# accept_report prints, for one round's log, what failed in it and the three
+# packages that took longest: how close the round came to the package timeout
+# is the first thing to look at when a later one does not make it.
+accept_report() {
+  grep -aE '^(--- FAIL|FAIL[[:space:]]|panic: test timed out|WARNING: DATA RACE)|^[[:space:]]+--- FAIL' "$1" | sed 's/^/     /' | head -40
+  grep -aE '^ok[[:space:]]' "$1" | awk '{ t = $(NF); sub(/s$/, "", t); print t "\t" $2 }' | sort -rn | head -3 \
+    | awk -F'\t' '{ printf "     slowest: %7.0fs  %s\n", $1, $2 }'
 }
 
 fail=0
@@ -102,9 +152,45 @@ sweep_systest_leftovers() {
 # -----------------------------------------------------------------------------
 # Phase 1 — Go tests
 # -----------------------------------------------------------------------------
-if [ "$SYSTEM_ONLY" -eq 0 ]; then
+if [ "$ACCEPTANCE" -eq 1 ]; then
+  accept_dir="$(mktemp -d "${TMPDIR:-/tmp}/foliage-acceptance-XXXXXX")"
+  accept_summary=()
   echo "=================================================================="
-  echo "Phase 1: Go tests  (CACHE_MODE=${CACHE_MODE} go test ${PARALLEL} -count=1 ${RACE} ${COVER} ./...)"
+  echo "Acceptance: Go tests as they are, then ${ACCEPT_ROUNDS} race round(s) on ${SDK_ACCEPT_CPUS:-2} CPU with GOMAXPROCS=${SDK_ACCEPT_GOMAXPROCS:-4}"
+  echo "            package timeout ${GO_TEST_TIMEOUT}, CACHE_MODE=${CACHE_MODE}, logs in ${accept_dir}"
+  echo "=================================================================="
+  sweep_systest_leftovers
+
+  accept_log="${accept_dir}/plain.log"
+  echo ">> acceptance: Go tests without the race detector"
+  go test -timeout "$GO_TEST_TIMEOUT" -p 1 -count=1 ./... 2>&1 | tee "$accept_log"
+  if [ "${PIPESTATUS[0]}" -eq 0 ]; then
+    accept_summary+=("PASS  plain          ${accept_log}")
+  else
+    accept_summary+=("FAIL  plain          ${accept_log}")
+    fail=1
+  fi
+
+  accept_passed=0
+  for round in $(seq 1 "$ACCEPT_ROUNDS"); do
+    accept_log="${accept_dir}/race-${round}.log"
+    echo "------------------------------------------------------------------"
+    echo ">> acceptance: race round ${round} of ${ACCEPT_ROUNDS}"
+    sweep_systest_leftovers
+    run_acceptance_round 2>&1 | tee "$accept_log"
+    if [ "${PIPESTATUS[0]}" -eq 0 ]; then
+      accept_summary+=("PASS  race round ${round}   ${accept_log}")
+      accept_passed=$((accept_passed + 1))
+    else
+      accept_summary+=("FAIL  race round ${round}   ${accept_log}")
+      fail=1
+    fi
+  done
+fi
+
+if [ "$SYSTEM_ONLY" -eq 0 ] && [ "$ACCEPTANCE" -eq 0 ]; then
+  echo "=================================================================="
+  echo "Phase 1: Go tests  (CACHE_MODE=${CACHE_MODE} go test -timeout ${GO_TEST_TIMEOUT} ${PARALLEL} -count=1 ${RACE} ${COVER} ./...)"
   echo "=================================================================="
   sweep_systest_leftovers
   # shellcheck disable=SC2086
@@ -118,7 +204,9 @@ if [ "$SYSTEM_ONLY" -eq 0 ]; then
     echo ">> Coverage summary:"
     go tool cover -func=coverage.out | tail -n 1
   fi
+fi
 
+if [ "$SYSTEM_ONLY" -eq 0 ]; then
   # A wall-clock comparison is a measurement, not an invariant: it runs on its
   # own, without -race (the detector's overhead says nothing about the shipped
   # code) and without the other packages competing for the CPU. The gate drops
@@ -184,6 +272,15 @@ if [ "$GO_ONLY" -eq 0 ]; then
     echo ">> No system tests present yet (${SYS_DIR}/*/run.sh)."
     echo ">> See docs/TESTING.md \"Roadmap\" for the planned system-test map."
   fi
+fi
+
+if [ "$ACCEPTANCE" -eq 1 ]; then
+  echo "=================================================================="
+  echo "Acceptance: Go rounds (${accept_passed} of ${ACCEPT_ROUNDS} race rounds passed)"
+  for line in "${accept_summary[@]}"; do
+    echo "  ${line}"
+    accept_report "${line##* }"
+  done
 fi
 
 echo "=================================================================="

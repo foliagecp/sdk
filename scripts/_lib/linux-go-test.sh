@@ -18,6 +18,14 @@ sdk_go_test_in_linux() (
     -v foliage-test-go-mod:/go/pkg/mod
     -v foliage-test-go-build:/root/.cache/go-build
     -e GOTOOLCHAIN=local -e "CACHE_MODE=${CACHE_MODE:-}")
+  # A CPU quota and a GOMAXPROCS of the caller's choosing: an acceptance round
+  # runs the tests as a loaded host would (scripts/run-all-tests.sh).
+  if [ -n "${SDK_TEST_DOCKER_CPUS:-}" ]; then
+    sdk_docker_args+=(--cpus "$SDK_TEST_DOCKER_CPUS")
+  fi
+  if [ -n "${SDK_TEST_GOMAXPROCS:-}" ]; then
+    sdk_docker_args+=(-e "GOMAXPROCS=$SDK_TEST_GOMAXPROCS")
+  fi
   if [ "${SDK_TEST_DOCKER_ACCESS:-0}" = 1 ]; then
     # testcontainers must reach sibling containers through the host's
     # published ports, not through this Go container's loopback address.

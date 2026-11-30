@@ -137,6 +137,55 @@ then the system tests (when present). Flags:
 | `--quick` | run Go packages in parallel (fast, may flake) |
 | `--go-only` | skip the system-test phase |
 | `--system-only` | skip the Go-test phase |
+| `--acceptance[=ROUNDS]` | the run a release is accepted on, see below |
+
+One package's tests may take `SDK_TEST_TIMEOUT` (30 minutes). `go test` gives a
+package 10 minutes of its own accord, and `embedded/graph/crud` and
+`statefun/cache` — about 200 seconds each under the race detector on an idle
+workstation — went over that on a loaded acceptance host. A test that hangs is
+still stopped: by its own deadline first, by this one last.
+
+### Acceptance run
+
+```sh
+scripts/run-all-tests.sh --acceptance        # 3 race rounds
+scripts/run-all-tests.sh --acceptance=10     # 10 race rounds
+```
+
+One `--race` run on an idle workstation says little about a host that is doing
+other work, and that is the host a release is accepted on. Tests carry limits
+in wall-clock time — a deadline, a wait, a package timeout — and a limit that
+is ten times what the test needs on a fast machine is not enough on one three
+times slower under the race detector. v0.5.11 passed `--race` on a workstation
+twice and failed it twice on the acceptance host, in three packages: two tests
+over a limit of their own and two packages over `go test`'s ten minutes.
+
+The acceptance run puts the workstation in that host's place:
+
+1. the Go tests once as they are, without the race detector;
+2. the Go tests `ROUNDS` times under the race detector, in Linux, on a CPU quota
+   (`SDK_ACCEPT_CPUS`, 2 by default) with `GOMAXPROCS` above it
+   (`SDK_ACCEPT_GOMAXPROCS`, 4): more runnable goroutines than CPU is what a
+   busy host looks like from inside;
+3. the performance gate, report only, and the system tests race-checked.
+
+A failed round does not stop the next one. The run ends with a line per round:
+what failed in it and the three packages that took longest, to show how far the
+round was from the package timeout. Every round's log is kept and its path
+printed. It needs Docker, on Linux as well as on macOS.
+
+How much a clean run says depends on the rounds. A failure that happens once in
+`k` runs under these conditions is met in `ROUNDS` rounds with probability
+`1 - (1 - 1/k)^ROUNDS`:
+
+| Fails once in | 3 rounds | 5 rounds | 10 rounds | 20 rounds |
+|---|---|---|---|---|
+| 2 runs | 88% | 97% | 99.9% | 100% |
+| 5 runs | 49% | 67% | 89% | 99% |
+| 20 runs | 14% | 23% | 40% | 64% |
+
+No number of rounds proves that a failure cannot happen. What the quota does is
+make the failures that depend on the machine frequent instead of rare.
 
 ### Race detector / benchmarks
 
@@ -200,7 +249,8 @@ real NATS instance with the runtime in its own container.
 
 ## 7. CI guidance
 
-- Gate: `scripts/run-all-tests.sh` (serial Go tests) + `--race` on a nightly job.
+- Gate: `scripts/run-all-tests.sh` (serial Go tests) + `--race` on a nightly job;
+  `--acceptance` before a release is handed over.
 - Keep a coverage gate on the P0/P1 packages once the system tests land.
 - Do not run the embedded-NATS packages in parallel in CI; ensure a clean
   process state between runs.
