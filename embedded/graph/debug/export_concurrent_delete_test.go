@@ -37,14 +37,27 @@ import (
 	"github.com/stretchr/testify/suite"
 )
 
-const exportDeleteDeadline = 2 * time.Second
+// A deadlock between the export and a delete lasts until a per-key lock gives
+// up, and an export that is merely slow returns long before that: the two are
+// told apart by the lock timeout, not by how fast the machine is.
+//
+// The export is therefore given half of the lock timeout, and both are long.
+// They used to be 2 and 3 seconds, and the export, which queues behind sixteen
+// writers for the same vertex, took most of the two on a loaded machine: under
+// the race detector on a busy host one run in five was reported as hung with
+// no deadlock in it.
+const (
+	exportLockTimeout    = 30 * time.Second
+	exportDeleteDeadline = exportLockTimeout / 2
+	// What the writers are given to stop once the export is over: on unfixed
+	// code they are inside the deadlock and leave it at the lock timeout.
+	exportWritersStop = exportLockTimeout + 5*time.Second
+)
 
-// On UNFIXED code these tests reproduce a deadlock that only self-heals at the
-// per-key lock timeout. Bound that timeout so the deadlock — and the runtime
-// shutdown after the test fails, and any follow-on test — clears in seconds instead
-// of the 5-minute production default. exportDeleteDeadline stays below it so the
-// export is still observed to hang (the test fails) before the lock times out.
-func init() { crud.SetGraphKeyLockTimeoutForTest(3 * time.Second) }
+// The production lock timeout is five minutes; bound it so that the deadlock,
+// the runtime shutdown after the failed test and any test that follows clear
+// in tens of seconds.
+func init() { crud.SetGraphKeyLockTimeoutForTest(exportLockTimeout) }
 
 type ExportConcurrentDeleteSuite struct {
 	test.StatefunTestSuite
@@ -88,6 +101,10 @@ func (s *ExportConcurrentDeleteSuite) waitForVertex(id string) {
 // the deadline. completed==false means it was stuck (the deadlock).
 func (s *ExportConcurrentDeleteSuite) exportInline(rootID string) (r *easyjson.JSON, completed bool) {
 	done := make(chan *easyjson.JSON, 1)
+	started := time.Now()
+	defer func() {
+		s.T().Logf("export took %s (hung after %s)", time.Since(started).Round(time.Millisecond), exportDeleteDeadline)
+	}()
 	go func() {
 		p := easyjson.NewJSONObject()
 		p.SetByPath("format", easyjson.NewJSON("dot"))
@@ -174,7 +191,7 @@ func (s *ExportConcurrentDeleteSuite) Test_ExportCompletesDuringConcurrentObject
 	time.Sleep(200 * time.Millisecond)
 	r, completed := s.exportInline(root)
 	close(stop)
-	waitOrTimeout(&wg, 8*time.Second)
+	waitOrTimeout(&wg, exportWritersStop)
 
 	if !completed {
 		s.FailNow("EXPORT HUNG", "export did not complete within %s under concurrent object.delete (lock-order deadlock)", exportDeleteDeadline)
@@ -226,7 +243,7 @@ func (s *ExportConcurrentDeleteSuite) Test_ExportCompletesDuringConcurrentTypeDe
 	}()
 
 	r, completed := s.exportInline(root)
-	waitOrTimeout(&wg, 8*time.Second)
+	waitOrTimeout(&wg, exportWritersStop)
 
 	if !completed {
 		s.FailNow("EXPORT HUNG", "export did not complete within %s during a concurrent type.delete cascade (lock-order deadlock)", exportDeleteDeadline)
