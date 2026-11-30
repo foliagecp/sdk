@@ -18,7 +18,7 @@
 #
 #   --race        race-check Go tests and containerized recovery regressions
 #   --acceptance  the run a release is accepted on: the Go tests once as they
-#                 are, then ROUNDS times (3 by default) under the race detector
+#                 are, then ROUNDS times (10 by default) under the race detector
 #                 in Linux on a CPU quota, as on a loaded acceptance host, then
 #                 the system tests race-checked. No round stops the next one;
 #                 the run ends with what failed in which round. Needs Docker.
@@ -52,7 +52,7 @@ GO_ONLY=0
 SYSTEM_ONLY=0
 CACHE_MODE_ARG=""
 ACCEPTANCE=0
-ACCEPT_ROUNDS=3
+ACCEPT_ROUNDS=10
 GO_TEST_TIMEOUT="${SDK_TEST_TIMEOUT:-30m}"
 
 ARGS=("$@")

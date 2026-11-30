@@ -148,8 +148,8 @@ still stopped: by its own deadline first, by this one last.
 ### Acceptance run
 
 ```sh
-scripts/run-all-tests.sh --acceptance        # 3 race rounds
-scripts/run-all-tests.sh --acceptance=10     # 10 race rounds
+scripts/run-all-tests.sh --acceptance        # 10 race rounds
+scripts/run-all-tests.sh --acceptance=3      # a shorter look: 3 race rounds
 ```
 
 One `--race` run on an idle workstation says little about a host that is doing
