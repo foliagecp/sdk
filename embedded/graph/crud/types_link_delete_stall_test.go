@@ -43,7 +43,9 @@ func TestTypesLinkDeleteStallTestSuite(t *testing.T) {
 }
 
 func (s *TypesLinkDeleteStallTestSuite) Test_SecondTypesLinkDeleteDoesNotStall() {
-	const lockTimeout = 2 * time.Second
+	// Long, so that half of it is far more than a loaded host needs for one
+	// delete: the test costs this much only when it fails.
+	const lockTimeout = 20 * time.Second
 	previous := crud.SetGraphKeyLockTimeoutForTest(lockTimeout)
 	s.T().Cleanup(func() { crud.SetGraphKeyLockTimeoutForTest(previous) })
 

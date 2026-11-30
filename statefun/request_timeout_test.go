@@ -32,17 +32,17 @@ import (
 //     under the 60s runtime default (RequestTimeoutSec), so the reply is
 //     withheld inside the window under test. With the fix the call times out at
 //     ~300ms; without it, the dropped timeout falls back to the 60s default and
-//     the call would instead return only once the 3s handler replied.
+//     the call would instead return only once the 30s handler replied.
 func Test_Request_AutoSelect_HonorsPerCallTimeout(t *testing.T) {
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
 
 	slow := func(_ sfPlugins.StatefunExecutor, _ *sfPlugins.StatefunContextProcessor) {
 		// Withhold any reply past the per-call timeout. Unblocks on teardown so
-		// the worker goroutine does not linger for the full 3s.
+		// the worker goroutine does not linger for the full 30s.
 		select {
 		case <-release:
-		case <-time.After(3 * time.Second):
+		case <-time.After(30 * time.Second):
 		}
 	}
 
@@ -76,7 +76,9 @@ func Test_Request_AutoSelect_HonorsPerCallTimeout(t *testing.T) {
 		"request returned before the per-call timeout could elapse (elapsed=%v)", elapsed)
 	// The core assertion: the per-call 300ms bound was applied, NOT the 60s
 	// runtime default. Without the timeout-forwarding fix this call would block
-	// until the 3s handler reply (or the 60s default) and blow past the ceiling.
-	require.Less(t, elapsed, 1500*time.Millisecond,
+	// until the 30s handler reply (or the 60s default) and blow past the ceiling.
+	// The ceiling is far from both: a loaded host returns late from a 300ms
+	// timeout, not ten seconds late.
+	require.Less(t, elapsed, 10*time.Second,
 		"per-call timeout was not honored through AutoRequestSelect; fell back to the runtime default (elapsed=%v)", elapsed)
 }

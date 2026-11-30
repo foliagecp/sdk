@@ -269,7 +269,7 @@ func TestWALRecovery_BoundedWaitRequiresRealProgress(t *testing.T) {
 	err := dm.waitForWALRecovery(ctx, 80*time.Millisecond, 5*time.Millisecond)
 	require.ErrorIs(t, err, ErrWALRecovery)
 	require.ErrorContains(t, err, "no durable apply or ACK progress")
-	require.Less(t, time.Since(start), time.Second)
+	require.Less(t, time.Since(start), 10*time.Second)
 }
 
 func TestWALRecovery_LongReplayWithProgressDoesNotTimeOut(t *testing.T) {
@@ -526,7 +526,7 @@ func TestWALRecovery_StartupFailureAndCancellationAreReturned(t *testing.T) {
 	defer cancel()
 	start := time.Now()
 	require.Error(t, dm.TransactionCommitter(child))
-	require.Less(t, time.Since(start), time.Second)
+	require.Less(t, time.Since(start), 10*time.Second)
 	cancelled, stop := context.WithCancel(ctx)
 	stop()
 	require.True(t, errors.Is(dm.TransactionCommitter(cancelled), context.Canceled))

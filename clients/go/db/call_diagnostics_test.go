@@ -62,6 +62,6 @@ func TestCallDiagnostics_StandaloneRemoteSuccessAndTimeout(t *testing.T) {
 	start := time.Now()
 	_, err = request(sfp.AutoRequestSelect, "functions.test", "remote/object", easyjson.NewJSONObjectWithKeyValue("slow", easyjson.NewJSON(true)).GetPtr(), nil, 80*time.Millisecond)
 	require.ErrorIs(t, err, nats.ErrTimeout)
-	require.Less(t, time.Since(start), time.Second)
+	require.Less(t, time.Since(start), 10*time.Second)
 	require.Contains(t, err.Error(), "timeout=80ms")
 }

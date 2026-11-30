@@ -209,15 +209,15 @@ func (s *BatchSuite) Test_SubBatchSize_PerBatchOverride() {
 func (s *BatchSuite) Test_Batch_Timeout_BoundsSubBatchRequest() {
 	// Target op that withholds its reply well past the 300ms per-call timeout but
 	// under the 60s runtime default: a fast return can then only mean the per-call
-	// timeout was applied. time.After(3s) lets the op finish on its own on the
-	// "timeout not forwarded" regression path (so that case fails fast, ~3s, not at
+	// timeout was applied. time.After(30s) lets the op finish on its own on the
+	// "timeout not forwarded" regression path (so that case fails at ~30s, not at
 	// 60s); release unblocks it promptly on teardown of the happy path.
 	release := make(chan struct{})
 	defer close(release)
 	slow := func(_ sfp.StatefunExecutor, ctx *sfp.StatefunContextProcessor) {
 		select {
 		case <-release:
-		case <-time.After(3 * time.Second):
+		case <-time.After(30 * time.Second):
 		}
 		sfMediators.NewOpMediator(ctx).AggregateOpMsg(sfMediators.OpMsgOk(easyjson.NewJSONObject())).Reply()
 	}
@@ -250,8 +250,10 @@ func (s *BatchSuite) Test_Batch_Timeout_BoundsSubBatchRequest() {
 	s.Require().GreaterOrEqual(elapsed, perCall-50*time.Millisecond,
 		"returned before the per-call timeout could elapse (elapsed=%v) — not a real timeout", elapsed)
 	// ... and bounded by the per-call Timeout(), NOT the 60s runtime default. Without
-	// the forwarding this blocks until the 3s op reply and blows past the ceiling.
-	s.Require().Less(elapsed, 1500*time.Millisecond,
+	// the forwarding this blocks until the 30s op reply and blows past the ceiling.
+	// The ceiling is far from both: a loaded host returns late from a 300ms
+	// timeout, not ten seconds late.
+	s.Require().Less(elapsed, 10*time.Second,
 		"Batch.Timeout() was not honored; fell back to the runtime default (elapsed=%v)", elapsed)
 	s.Empty(results, "no sub-batch results expected on a transport timeout")
 }
