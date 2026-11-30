@@ -164,10 +164,16 @@ The acceptance run puts the workstation in that host's place:
 
 1. the Go tests once as they are, without the race detector;
 2. the Go tests `ROUNDS` times under the race detector, in Linux, on a CPU quota
-   (`SDK_ACCEPT_CPUS`, 2 by default) with `GOMAXPROCS` above it
+   (`SDK_ACCEPT_CPUS`, 1 by default) with `GOMAXPROCS` above it
    (`SDK_ACCEPT_GOMAXPROCS`, 4): more runnable goroutines than CPU is what a
    busy host looks like from inside;
 3. the performance gate, report only, and the system tests race-checked.
+
+The quota is right when a round is as slow here as on the acceptance host. The
+measure is `embedded/graph/crud`: about 200 seconds under the race detector on
+an idle workstation, 530 to 600 on the host that turned v0.5.11 down. A quota
+of 2 CPU left it at 215 to 230 on a workstation, which is no load at all; the
+"slowest" lines at the end of the run say where a given quota puts it.
 
 A failed round does not stop the next one. The run ends with a line per round:
 what failed in it and the three packages that took longest, to show how far the

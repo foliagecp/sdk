@@ -37,7 +37,7 @@
 #   SDK_TEST_TIMEOUT      what one package's tests may take (30m). go test's own
 #                         default is 10 minutes, which the two largest packages
 #                         leave under the race detector on a loaded machine.
-#   SDK_ACCEPT_CPUS       the CPU quota of an acceptance round (2)
+#   SDK_ACCEPT_CPUS       the CPU quota of an acceptance round (1)
 #   SDK_ACCEPT_GOMAXPROCS GOMAXPROCS of an acceptance round (4)
 #
 set -uo pipefail
@@ -115,7 +115,7 @@ run_go_tests() {
 run_acceptance_round() {
   source scripts/_lib/linux-go-test.sh
   SDK_TEST_DOCKER_ACCESS=1 SDK_TEST_SOURCE_MODE=rw \
-    SDK_TEST_DOCKER_CPUS="${SDK_ACCEPT_CPUS:-2}" SDK_TEST_GOMAXPROCS="${SDK_ACCEPT_GOMAXPROCS:-4}" \
+    SDK_TEST_DOCKER_CPUS="${SDK_ACCEPT_CPUS:-1}" SDK_TEST_GOMAXPROCS="${SDK_ACCEPT_GOMAXPROCS:-4}" \
     sdk_go_test_in_linux -timeout "$GO_TEST_TIMEOUT" -p 1 -count=1 -race ./...
 }
 
@@ -156,7 +156,7 @@ if [ "$ACCEPTANCE" -eq 1 ]; then
   accept_dir="$(mktemp -d "${TMPDIR:-/tmp}/foliage-acceptance-XXXXXX")"
   accept_summary=()
   echo "=================================================================="
-  echo "Acceptance: Go tests as they are, then ${ACCEPT_ROUNDS} race round(s) on ${SDK_ACCEPT_CPUS:-2} CPU with GOMAXPROCS=${SDK_ACCEPT_GOMAXPROCS:-4}"
+  echo "Acceptance: Go tests as they are, then ${ACCEPT_ROUNDS} race round(s) on ${SDK_ACCEPT_CPUS:-1} CPU with GOMAXPROCS=${SDK_ACCEPT_GOMAXPROCS:-4}"
   echo "            package timeout ${GO_TEST_TIMEOUT}, CACHE_MODE=${CACHE_MODE}, logs in ${accept_dir}"
   echo "=================================================================="
   sweep_systest_leftovers
