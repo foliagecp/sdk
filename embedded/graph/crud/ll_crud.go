@@ -1061,8 +1061,11 @@ func LLAPIVertexRead(_ sfPlugins.StatefunExecutor, ctx *sfPlugins.StatefunContex
 					}
 				}
 				if brokenTarget {
-					outLinkTypes = append(outLinkTypes)
-					outLinkIds = append(outLinkIds)
+					// Empty type and id, as details_v2 reports it: the three
+					// arrays stay parallel, so the links after this one keep
+					// their own type and id.
+					outLinkTypes = append(outLinkTypes, "")
+					outLinkIds = append(outLinkIds, "")
 				}
 			}
 			result.SetByPath("links.out.names", easyjson.NewJSON(outLinkNames))

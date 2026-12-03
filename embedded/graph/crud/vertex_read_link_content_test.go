@@ -18,6 +18,7 @@ package crud_test
 //      snapshot readers call vertex.read exactly this way.
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 	"github.com/foliagecp/sdk/embedded/graph/crud"
 	sfMediators "github.com/foliagecp/sdk/statefun/mediator"
 	sfPlugins "github.com/foliagecp/sdk/statefun/plugins"
+	"github.com/foliagecp/sdk/statefun/system"
 	"github.com/foliagecp/sdk/statefun/test"
 	"github.com/stretchr/testify/suite"
 )
@@ -185,4 +187,43 @@ func (s *VertexReadLinkContentTestSuite) Test_WithLinkContent_ThroughBatch() {
 	s.Len(results, 1)
 	s.Truef(results[0].OK(), "batched vertex.read must succeed; status=%s", results[0].Status)
 	s.assertContentShape(outLinksByName(results[0].Data))
+}
+
+// The legacy shape keeps links.out as three parallel arrays. A link whose
+// target key cannot be parsed got its name but neither its type nor its id,
+// so every link after it was reported with the type and id of the next one.
+// Now it gets an empty type and id, as details_v2 reports it.
+func (s *VertexReadLinkContentTestSuite) Test_LegacyShape_BrokenTargetKeepsArraysParallel() {
+	s.bootstrap()
+	g := s.dbc.Graph
+	for _, id := range []string{"bt-src", "bt-1", "bt-2", "bt-3"} {
+		s.Require().NoError(g.VertexCreate(id))
+	}
+	targets := map[string]string{"ln-1": "bt-1", "ln-2": "bt-2", "ln-3": "bt-3"}
+	for name, to := range targets {
+		s.Require().NoError(g.VerticesLinkCreate("bt-src", to, name, "lt", nil))
+	}
+	// Break the target of the link in the middle of the name order.
+	src := s.SetThisDomainPreffix("bt-src")
+	s.Require().True(s.Runtime().Domain.Cache().SetValue(
+		fmt.Sprintf(crud.OutLinkTargetKeyPrefPattern+crud.KeySuff1Pattern, src, "ln-2"), []byte("no-dot"), true, system.GetCurrentTimeNs()))
+
+	data, err := g.VertexRead("bt-src", true)
+	s.Require().NoError(err)
+	names, ok1 := data.GetByPath("links.out.names").AsArrayString()
+	types, ok2 := data.GetByPath("links.out.types").AsArrayString()
+	ids, ok3 := data.GetByPath("links.out.ids").AsArrayString()
+	s.Require().True(ok1 && ok2 && ok3, "links.out must hold names, types and ids: %s", data.ToString())
+	s.Require().Len(names, 3)
+	s.Require().Len(types, len(names), "types must stay parallel to names")
+	s.Require().Len(ids, len(names), "ids must stay parallel to names")
+	for i, name := range names {
+		if name == "ln-2" {
+			s.Equal("", types[i], "the broken link must report an empty type")
+			s.Equal("", ids[i], "the broken link must report an empty id")
+			continue
+		}
+		s.Equalf("lt", types[i], "link %s", name)
+		s.Equalf(s.SetThisDomainPreffix(targets[name]), ids[i], "link %s must report its own target", name)
+	}
 }
