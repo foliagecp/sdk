@@ -88,3 +88,23 @@ func ResetPackageCachesForTest() {
 func clearSyncMapForTest(m *sync.Map) {
 	m.Range(func(k, _ any) bool { m.Delete(k); return true })
 }
+
+// SetLockOrderCheckForTest turns the graph lock order check on or off (see
+// lock_order.go) and returns the previous setting.
+func SetLockOrderCheckForTest(on bool) (previous bool) { return lockOrderCheck.Swap(on) }
+
+// LockOrderViolationsForTest returns, per function type and kind, how many
+// acquisitions broke the graph lock order since the process started.
+func LockOrderViolationsForTest() map[string]int {
+	lockOrderViolations.Lock()
+	defer lockOrderViolations.Unlock()
+	out := make(map[string]int, len(lockOrderViolations.seen))
+	for k, v := range lockOrderViolations.seen {
+		out[k] = v
+	}
+	return out
+}
+
+// GraphKeyLockTimeoutsForTest returns how many graph lock acquisitions in this
+// process gave up after the key-lock timeout and went on without the lock.
+func GraphKeyLockTimeoutsForTest() int64 { return graphKeyLockTimeouts.Load() }

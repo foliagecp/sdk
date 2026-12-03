@@ -334,7 +334,6 @@ by the TypesLink between the objects' direct types.
 */
 func ReadObjectsLinkFromSuperTypes(_ sfPlugins.StatefunExecutor, ctx *sfPlugins.StatefunContextProcessor) {
 	selfID := getOriginalID(ctx.Self.ID)
-	opTime := getOpTimeFromPayloadIfExist(ctx.Payload)
 
 	om := sfMediators.NewOpMediator(ctx)
 
@@ -352,8 +351,7 @@ func ReadObjectsLinkFromSuperTypes(_ sfPlugins.StatefunExecutor, ctx *sfPlugins.
 	fromClaimType := ctx.Domain.CreateObjectIDWithHubDomain(ctx.Payload.GetByPath("from_super_type").AsStringDefault(""), true)
 	toClaimType := ctx.Domain.CreateObjectIDWithHubDomain(ctx.Payload.GetByPath("to_super_type").AsStringDefault(""), true)
 
-	// Resolve the SPECIFIC edge (by KV) BEFORE locking so we read-lock the edge
-	// itself, not the owner vertex.
+	// Resolve the SPECIFIC edge (by KV): link.read below is addressed by its name.
 	linkName, _, edgeExists := resolveSuperTypeLinkForPair(ctx, selfID, objectToID, fromClaimType, toClaimType)
 	if !edgeExists {
 		om.AggregateOpMsg(sfMediators.OpMsgIdle(fmt.Sprintf("object link from=%s to=%s with claimed types (%s,%s) does not exist", selfID, objectToID,
@@ -361,9 +359,9 @@ func ReadObjectsLinkFromSuperTypes(_ sfPlugins.StatefunExecutor, ctx *sfPlugins.
 		return
 	}
 
-	// Read-lock the EDGE (owner + name).
-	operationKeysMutexLock(ctx, []string{edgeLockKey(selfID, linkName)}, false, opTime)
-
+	// No lock here: the delegated link.read read-locks this edge itself. The
+	// object types below may be read through requests that take vertex locks,
+	// which must not wait while an edge lock is held (lock_order.go).
 	payload := easyjson.NewJSONObject()
 	payload.SetByPath("name", easyjson.NewJSON(linkName))
 	payload.SetByPath("details", easyjson.NewJSON(true))
@@ -373,7 +371,6 @@ func ReadObjectsLinkFromSuperTypes(_ sfPlugins.StatefunExecutor, ctx *sfPlugins.
 	fromObjectType, _ := findObjectType(ctx, selfID)
 	toObjectType, _ := findObjectType(ctx, objectToID)
 
-	operationKeysMutexUnlock(ctx)
 	om.AggregateOpMsg(m)
 
 	if om.GetLastSyncOp().Data.PathExists("op_stack") {

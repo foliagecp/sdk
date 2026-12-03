@@ -1,0 +1,227 @@
+package crud_test
+
+// PRENT-974. Deleting an object and an operation on a link of that object,
+// run at the same time, waited for each other until the key-lock timeout
+// (GRAPH_KEY_LOCK_TIMEOUT_SEC, five minutes by default).
+//
+// ObjectDelete(B) holds B and, cleaning B's links, took the vertex at the
+// other end of each link. An operation on the link A→B guards A and B in
+// sorted order and then takes the edge. With A sorted before B the link
+// operation held A and waited for B while the deletion held B and waited for
+// A. Neither went on until one of the locks gave up. Two linked objects
+// deleted at once waited for each other in any order: each held itself and
+// took the other.
+//
+// The deletion now takes the edge of each link, not the vertex at its other
+// end, and the link operation takes the edge only once it holds both ends.
+//
+// Each case runs the two operations at the same moment, many times over, with
+// the ids ordered the way that deadlocked. Two operations waiting for each
+// other end only when a lock gives up, so the check is the count of lock
+// acquisitions that gave up, not a time; the timeout is long so that a
+// loaded host never reaches it by being slow. After each run the graph must
+// hold no link to the deleted object and the survivor must be consistent.
+
+import (
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/foliagecp/easyjson"
+	"github.com/foliagecp/sdk/clients/go/db"
+	"github.com/foliagecp/sdk/embedded/graph/crud"
+	"github.com/foliagecp/sdk/statefun/test"
+	"github.com/stretchr/testify/suite"
+)
+
+type DeleteLinkLockOrderTestSuite struct {
+	test.StatefunTestSuite
+	cmdb db.CMDBSyncClient
+}
+
+func TestDeleteLinkLockOrderTestSuite(t *testing.T) {
+	suite.Run(t, new(DeleteLinkLockOrderTestSuite))
+}
+
+const lockOrderIterations = 40
+
+func (s *DeleteLinkLockOrderTestSuite) start() {
+	const lockTimeout = 60 * time.Second
+	previous := crud.SetGraphKeyLockTimeoutForTest(lockTimeout)
+	s.T().Cleanup(func() { crud.SetGraphKeyLockTimeoutForTest(previous) })
+
+	crud.RegisterAllFunctionTypes(s.Runtime())
+	s.Require().NoError(s.StartRuntime())
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := s.CacheValue(crud.BUILT_IN_TYPES); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	dbc, err := db.NewDBSyncClientFromRequestFunction(s.Runtime().Request)
+	s.Require().NoError(err)
+	s.cmdb = dbc.CMDB
+
+	// Objects of lo_a are named "a...", of lo_b "b...": an a-object sorts
+	// before a b-object, the order that deadlocked.
+	s.Require().NoError(s.cmdb.TypeCreate("lo_a"))
+	s.Require().NoError(s.cmdb.TypeCreate("lo_b"))
+	s.Require().NoError(s.cmdb.TypesLinkCreate("lo_a", "lo_b", "peer", nil))
+	s.Require().NoError(s.cmdb.TypesLinkCreate("lo_b", "lo_a", "back", nil))
+}
+
+// together runs both operations at the same moment and returns their errors.
+func together(first, second func() error) (error, error) {
+	var wg sync.WaitGroup
+	gate := make(chan struct{})
+	var e1, e2 error
+	wg.Add(2)
+	go func() { defer wg.Done(); <-gate; e1 = first() }()
+	go func() { defer wg.Done(); <-gate; e2 = second() }()
+	close(gate)
+	wg.Wait()
+	return e1, e2
+}
+
+// requireNoLockGaveUp fails when a graph lock acquisition gave up after the
+// key-lock timeout since `before`: two operations waited for each other.
+func (s *DeleteLinkLockOrderTestSuite) requireNoLockGaveUp(before int64, what string, i int) {
+	s.T().Helper()
+	if n := crud.GraphKeyLockTimeoutsForTest() - before; n > 0 {
+		s.FailNowf("operations waited for each other",
+			"%s, run %d: %d graph lock acquisition(s) waited out the key-lock timeout, which only two operations waiting for each other do", what, i, n)
+	}
+}
+
+// requireNoLinkTo checks that the object `from` keeps no link, on either side,
+// to the deleted object `to`, and that `from` itself is consistent.
+func (s *DeleteLinkLockOrderTestSuite) requireNoLinkTo(from, to, what string, i int) {
+	s.T().Helper()
+	c := s.Runtime().Domain.Cache()
+	fromID, toID := s.SetThisDomainPreffix(from), s.SetThisDomainPreffix(to)
+	for _, k := range c.GetKeysByPattern(fmt.Sprintf(crud.OutLinkTargetKeyPrefPattern+">", fromID)) {
+		v, err := c.GetValue(k)
+		s.Require().NoError(err)
+		s.Require().Falsef(strings.HasSuffix(string(v), "."+toID), "%s, run %d: %s still links to the deleted %s (%s)", what, i, from, to, k)
+	}
+	s.Require().Emptyf(c.GetKeysByPattern(fmt.Sprintf(crud.InLinkKeyPrefPattern+"%s.>", fromID, toID)),
+		"%s, run %d: %s still holds the in-link of the deleted %s", what, i, from, to)
+	assertObjectConsistent(s.T(), c, fromID)
+	_, err := s.cmdb.ObjectRead(to)
+	s.Require().Errorf(err, "%s, run %d: the deleted %s still reads", what, i, to)
+}
+
+// The case of the report: B is deleted while the link A→B is deleted.
+func (s *DeleteLinkLockOrderTestSuite) Test_ObjectDeleteAndIncomingLinkDelete() {
+	s.start()
+	const what = "ObjectDelete(B) with ObjectsLinkDelete(A, B)"
+	for i := 0; i < lockOrderIterations; i++ {
+		a, b := fmt.Sprintf("a_ild_%03d", i), fmt.Sprintf("b_ild_%03d", i)
+		s.Require().NoError(s.cmdb.ObjectCreate(a, "lo_a"))
+		s.Require().NoError(s.cmdb.ObjectCreate(b, "lo_b"))
+		s.Require().NoError(s.cmdb.ObjectsLinkCreate(a, b, "l", nil))
+
+		before := crud.GraphKeyLockTimeoutsForTest()
+		eDel, _ := together(
+			func() error { return s.cmdb.ObjectDelete(b) },
+			func() error { return s.cmdb.ObjectsLinkDelete(a, b) }, // gone or not, both are right
+		)
+		s.requireNoLockGaveUp(before, what, i)
+		s.Require().NoErrorf(eDel, "%s, run %d: the object delete failed", what, i)
+		s.requireNoLinkTo(a, b, what, i)
+	}
+}
+
+// B is deleted while the link A→B is created: the link either never appears
+// or is removed with B.
+func (s *DeleteLinkLockOrderTestSuite) Test_ObjectDeleteAndIncomingLinkCreate() {
+	s.start()
+	const what = "ObjectDelete(B) with ObjectsLinkCreate(A, B)"
+	for i := 0; i < lockOrderIterations; i++ {
+		a, b := fmt.Sprintf("a_ilc_%03d", i), fmt.Sprintf("b_ilc_%03d", i)
+		s.Require().NoError(s.cmdb.ObjectCreate(a, "lo_a"))
+		s.Require().NoError(s.cmdb.ObjectCreate(b, "lo_b"))
+
+		before := crud.GraphKeyLockTimeoutsForTest()
+		eDel, _ := together(
+			func() error { return s.cmdb.ObjectDelete(b) },
+			func() error { return s.cmdb.ObjectsLinkCreate(a, b, "l", nil) }, // refused once B is gone
+		)
+		s.requireNoLockGaveUp(before, what, i)
+		s.Require().NoErrorf(eDel, "%s, run %d: the object delete failed", what, i)
+		s.requireNoLinkTo(a, b, what, i)
+	}
+}
+
+// B is deleted while the link A→B is updated.
+func (s *DeleteLinkLockOrderTestSuite) Test_ObjectDeleteAndIncomingLinkUpdate() {
+	s.start()
+	const what = "ObjectDelete(B) with ObjectsLinkUpdate(A, B)"
+	for i := 0; i < lockOrderIterations; i++ {
+		a, b := fmt.Sprintf("a_ilu_%03d", i), fmt.Sprintf("b_ilu_%03d", i)
+		s.Require().NoError(s.cmdb.ObjectCreate(a, "lo_a"))
+		s.Require().NoError(s.cmdb.ObjectCreate(b, "lo_b"))
+		s.Require().NoError(s.cmdb.ObjectsLinkCreate(a, b, "l", nil))
+
+		body := easyjson.NewJSONObjectWithKeyValue("run", easyjson.NewJSON(i))
+		before := crud.GraphKeyLockTimeoutsForTest()
+		eDel, _ := together(
+			func() error { return s.cmdb.ObjectDelete(b) },
+			func() error { return s.cmdb.ObjectsLinkUpdate(a, b, nil, body, false) },
+		)
+		s.requireNoLockGaveUp(before, what, i)
+		s.Require().NoErrorf(eDel, "%s, run %d: the object delete failed", what, i)
+		s.requireNoLinkTo(a, b, what, i)
+	}
+}
+
+// B is deleted while its own link B→C is deleted, C sorting before B: the same
+// wait through B's outgoing link.
+func (s *DeleteLinkLockOrderTestSuite) Test_ObjectDeleteAndOutgoingLinkDelete() {
+	s.start()
+	const what = "ObjectDelete(B) with ObjectsLinkDelete(B, C)"
+	for i := 0; i < lockOrderIterations; i++ {
+		b, c := fmt.Sprintf("b_old_%03d", i), fmt.Sprintf("a_old_%03d", i)
+		s.Require().NoError(s.cmdb.ObjectCreate(b, "lo_b"))
+		s.Require().NoError(s.cmdb.ObjectCreate(c, "lo_a"))
+		s.Require().NoError(s.cmdb.ObjectsLinkCreate(b, c, "l", nil))
+
+		before := crud.GraphKeyLockTimeoutsForTest()
+		eDel, _ := together(
+			func() error { return s.cmdb.ObjectDelete(b) },
+			func() error { return s.cmdb.ObjectsLinkDelete(b, c) },
+		)
+		s.requireNoLockGaveUp(before, what, i)
+		s.Require().NoErrorf(eDel, "%s, run %d: the object delete failed", what, i)
+		s.requireNoLinkTo(c, b, what, i)
+	}
+}
+
+// Two linked objects are deleted at once. Each deletion held its own object and
+// took the other's, so they waited for each other in any order of ids.
+func (s *DeleteLinkLockOrderTestSuite) Test_TwoLinkedObjectsDeletedTogether() {
+	s.start()
+	const what = "ObjectDelete(A) with ObjectDelete(B), A→B"
+	for i := 0; i < lockOrderIterations; i++ {
+		a, b := fmt.Sprintf("a_tld_%03d", i), fmt.Sprintf("b_tld_%03d", i)
+		s.Require().NoError(s.cmdb.ObjectCreate(a, "lo_a"))
+		s.Require().NoError(s.cmdb.ObjectCreate(b, "lo_b"))
+		s.Require().NoError(s.cmdb.ObjectsLinkCreate(a, b, "l", nil))
+
+		before := crud.GraphKeyLockTimeoutsForTest()
+		eA, eB := together(
+			func() error { return s.cmdb.ObjectDelete(a) },
+			func() error { return s.cmdb.ObjectDelete(b) },
+		)
+		s.requireNoLockGaveUp(before, what, i)
+		s.Require().NoErrorf(eA, "%s, run %d: the delete of A failed", what, i)
+		s.Require().NoErrorf(eB, "%s, run %d: the delete of B failed", what, i)
+		_, err := s.cmdb.ObjectRead(a)
+		s.Require().Errorf(err, "%s, run %d: the deleted A still reads", what, i)
+		_, err = s.cmdb.ObjectRead(b)
+		s.Require().Errorf(err, "%s, run %d: the deleted B still reads", what, i)
+	}
+}

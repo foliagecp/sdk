@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"fmt"
 	"regexp"
-	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -54,6 +53,11 @@ var (
 )
 
 func graphKeyLockTimeoutValue() time.Duration { return time.Duration(graphKeyLockTimeout.Load()) }
+
+// graphKeyLockTimeouts counts the lock acquisitions that gave up after
+// graphKeyLockTimeout and went on without the lock. Two operations waiting for
+// each other end only that way.
+var graphKeyLockTimeouts atomic.Int64
 
 // SetGraphKeyLockTimeoutForTest overrides graphKeyLockTimeout and returns the
 // value it replaced, so a test can put it back. graphKeyLockTimeout is resolved
@@ -147,7 +151,7 @@ func getOriginalID(ID string) string {
 // lock bookkeeping; the bookkeeping now hashes recorded keys itself — see
 // lockRecSeg — so that constraint is no longer load-bearing here.)
 func edgeLockKey(ownerID, linkName string) string {
-	return "edge_" + system.GetHashStr(ownerID+"\x00"+linkName)
+	return edgeLockKeyPrefix + system.GetHashStr(ownerID+"\x00"+linkName)
 }
 
 // lockRecSeg returns the payload path segment under which a held graph-key
@@ -236,7 +240,8 @@ func makeSequenceFreeParentBasedID(ctx *sfPlugins.StatefunContextProcessor, targ
 
 func operationKeysMutexLock(ctx *sfPlugins.StatefunContextProcessor, keys []string, writeOperation bool, opTime int64) {
 	keys = system.UniqueStrings(keys)
-	sort.Strings(keys)
+	sortLockKeys(keys) // vertices, then edges: see lock_order.go
+	checkLockOrder(ctx, keys)
 
 	timeout := graphKeyLockTimeoutValue()
 	lockedWriteAny := false
@@ -251,6 +256,7 @@ func operationKeysMutexLock(ctx *sfPlugins.StatefunContextProcessor, keys []stri
 					recordHeldLock(ctx, k, "w")
 					lockedWriteAny = true
 				} else {
+					graphKeyLockTimeouts.Add(1)
 					lg.Logf(lg.WarnLevel, "operationKeysMutexLock: write-lock acquire for key=%s timed out after %s; proceeding without it", k, timeout)
 				}
 			}
@@ -259,6 +265,7 @@ func operationKeysMutexLock(ctx *sfPlugins.StatefunContextProcessor, keys []stri
 				if graphIdKeyMutex.RLockTimeout(k, timeout) {
 					recordHeldLock(ctx, k, "r")
 				} else {
+					graphKeyLockTimeouts.Add(1)
 					lg.Logf(lg.WarnLevel, "operationKeysMutexLock: read-lock acquire for key=%s timed out after %s; proceeding without it", k, timeout)
 				}
 			}
@@ -269,10 +276,10 @@ func operationKeysMutexLock(ctx *sfPlugins.StatefunContextProcessor, keys []stri
 	}
 }
 
-// operationKeysMutexLockMixed locks several graph keys in a SINGLE sorted pass,
-// each in its own mode: writeKeys exclusively, readKeys shared. The single
-// sorted order keeps it deadlock-compatible with operationKeysMutexLock (which
-// also sorts).
+// operationKeysMutexLockMixed locks several graph keys in a SINGLE pass, each
+// in its own mode: writeKeys exclusively, readKeys shared. It takes them in the
+// same order as operationKeysMutexLock — vertices, then edges, each sorted (see
+// lock_order.go) — which keeps the two deadlock-compatible.
 //
 // A shared (read) lock here means "I only append my OWN distinct child under
 // this vertex (e.g. objects.out.to.<myObj>), which the cache child container
@@ -296,7 +303,8 @@ func operationKeysMutexLockMixed(ctx *sfPlugins.StatefunContextProcessor, writeK
 	for k := range write {
 		all = append(all, k)
 	}
-	sort.Strings(all)
+	sortLockKeys(all) // vertices, then edges: see lock_order.go
+	checkLockOrder(ctx, all)
 
 	timeout := graphKeyLockTimeoutValue()
 	lockedWriteAny := false
@@ -307,6 +315,7 @@ func operationKeysMutexLockMixed(ctx *sfPlugins.StatefunContextProcessor, writeK
 					recordHeldLock(ctx, k, "w")
 					lockedWriteAny = true
 				} else {
+					graphKeyLockTimeouts.Add(1)
 					lg.Logf(lg.WarnLevel, "operationKeysMutexLockMixed: write-lock acquire for key=%s timed out after %s; proceeding without it", k, timeout)
 				}
 			}
@@ -315,6 +324,7 @@ func operationKeysMutexLockMixed(ctx *sfPlugins.StatefunContextProcessor, writeK
 				if graphIdKeyMutex.RLockTimeout(k, timeout) {
 					recordHeldLock(ctx, k, "r")
 				} else {
+					graphKeyLockTimeouts.Add(1)
 					lg.Logf(lg.WarnLevel, "operationKeysMutexLockMixed: read-lock acquire for key=%s timed out after %s; proceeding without it", k, timeout)
 				}
 			}
@@ -760,8 +770,11 @@ func LLAPIVertexDelete(_ sfPlugins.StatefunExecutor, ctx *sfPlugins.StatefunCont
 
 	// Delete all out links -------------------------------
 	// When both endpoints are local (the common case) the whole link is deleted
-	// in-process under one {selfID, toId} write lock — selfID-side keys plus the
-	// descendant's in-link key — with no per-link statefun round-trip. A link
+	// in-process under its edge lock — selfID-side keys plus the descendant's
+	// in-link key — with no per-link statefun round-trip. The edge lock, not the
+	// descendant vertex: an operation on this link holds the descendant before
+	// it takes the edge, so locking the descendant here, while the caller may
+	// hold selfID, took the two in the opposite order (lock_order.go). A link
 	// whose descendant lives in another domain keeps the routed link.delete (its
 	// in-link key is physically remote).
 	const linkDeleteTypename = "functions.graph.api.link.delete"
@@ -771,8 +784,15 @@ func LLAPIVertexDelete(_ sfPlugins.StatefunExecutor, ctx *sfPlugins.StatefunCont
 		linkName := outLinkKeyTokens[len(outLinkKeyTokens)-1]
 
 		if linkType, toId, ok := resolveOutLinkByName(ctx, selfID, linkName); ok && ctx.Domain.GetDomainFromObjectID(toId) == ctx.Domain.Name() {
-			operationKeysMutexLock(ctx, []string{selfID, toId}, true, opTime)
-			if kind, target, found := resolveOutLinkByName(ctx, selfID, linkName); !found || kind != linkType || target != toId {
+			operationKeysMutexLock(ctx, []string{edgeLockKey(selfID, linkName)}, true, opTime)
+			kind, target, found := resolveOutLinkByName(ctx, selfID, linkName)
+			if !found {
+				// Removed meanwhile: by the deletion of the descendant, which
+				// cleans the same link under the same edge lock.
+				operationKeysMutexUnlock(ctx)
+				continue
+			}
+			if kind != linkType || target != toId {
 				operationKeysMutexUnlock(ctx)
 				failDelete("outgoing link changed while deletion was acquiring its lock; retry")
 				return
@@ -814,8 +834,9 @@ func LLAPIVertexDelete(_ sfPlugins.StatefunExecutor, ctx *sfPlugins.StatefunCont
 
 	// Delete all in links --------------------------------
 	// from-vertex local: delete its out-side keys and our in-link key in-process
-	// under one {fromObjectID, selfID} lock. from-vertex in another domain: keep
-	// the routed link.delete (its out-side keys are physically remote).
+	// under the link's edge lock (see the out links above for why not the
+	// from-vertex). from-vertex in another domain: keep the routed link.delete
+	// (its out-side keys are physically remote).
 	inLinkKeys := ctx.Domain.Cache().GetKeysByPattern(fmt.Sprintf(InLinkKeyPrefPattern+KeySuff1Pattern, selfID, ">"))
 	for _, inLinkKey := range inLinkKeys {
 		inLinkKeyTokens := strings.Split(inLinkKey, ".")

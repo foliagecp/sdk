@@ -1207,12 +1207,10 @@ func ReadTypesLink(_ sfPlugins.StatefunExecutor, ctx *sfPlugins.StatefunContextP
 		sfMediators.NewOpMediator(ctx).AggregateOpMsg(sfMediators.OpMsgFailed("operation predates cache recovery; retry with a new operation timestamp")).Reply()
 		return
 	}
-	// Read locks only the link owner (selfID); the target type vertex (toType) is not
-	// read here, only used to resolve the link name in the delegated link.read. Same
-	// unnecessary-lock / deadlock fix as LLAPILinkRead.
-	operationKeysMutexLock(ctx, []string{edgeLockKey(selfID, toType)}, false, opTime)
+	// No lock here: the delegated link.read read-locks the edge itself, under the
+	// key every writer of the link takes. Holding another edge lock around it
+	// would make this read wait for a lock while it holds one (lock_order.go).
 	om.AggregateOpMsg(sfMediators.OpMsgFromSfReply(ctx.Request(sfPlugins.AutoRequestSelect, "functions.graph.api.link.read", makeSequenceFreeParentBasedID(ctx, selfID), injectParentHoldsLocks(ctx, &payload), ctx.Options)))
-	operationKeysMutexUnlock(ctx)
 
 	if om.GetStatus() == sfMediators.SYNC_OP_STATUS_OK {
 		metaNew := readLinkBodyFromCache(ctx, selfID, toType)
@@ -1462,7 +1460,10 @@ func ReadObjectsLink(_ sfPlugins.StatefunExecutor, ctx *sfPlugins.StatefunContex
 		sfMediators.NewOpMediator(ctx).AggregateOpMsg(sfMediators.OpMsgFailed("operation predates cache recovery; retry with a new operation timestamp")).Reply()
 		return
 	}
-	operationKeysMutexLock(ctx, []string{edgeLockKey(selfID, objectToID)}, false, opTime)
+	// No lock here: the delegated link.read read-locks the edge itself, under the
+	// key every writer of the link takes. Resolving the types may read the
+	// objects and their types, which takes their vertex locks; under an edge lock
+	// that would wait for a vertex while holding the edge (lock_order.go).
 
 	// ReadObjectsLink reads the link of the BASE type declared by the TypesLink
 	// between the two objects' DIRECT (parent) types. SuperType/composition
@@ -1470,7 +1471,6 @@ func ReadObjectsLink(_ sfPlugins.StatefunExecutor, ctx *sfPlugins.StatefunContex
 	// read via functions.cmdb.api.objects.link.supertype.read instead.
 	fromObjectType, toObjectType, linkType, err := getReferenceLinkTypeBetweenTwoObjects(ctx, selfID, objectToID)
 	if err != nil {
-		operationKeysMutexUnlock(ctx)
 		om.AggregateOpMsg(sfMediators.OpMsgFailed(err.Error())).Reply()
 		return
 	}
@@ -1480,7 +1480,6 @@ func ReadObjectsLink(_ sfPlugins.StatefunExecutor, ctx *sfPlugins.StatefunContex
 	payload.SetByPath("type", easyjson.NewJSON(linkType))
 	payload.SetByPath("details", easyjson.NewJSON(true))
 	m := sfMediators.OpMsgFromSfReply(ctx.Request(sfPlugins.AutoRequestSelect, "functions.graph.api.link.read", makeSequenceFreeParentBasedID(ctx, selfID), injectParentHoldsLocks(ctx, &payload), ctx.Options))
-	operationKeysMutexUnlock(ctx)
 
 	// No base-type link between (from, to): the LL read came back non-OK with a
 	// "with name= does not exist" message (the name is resolved from the type

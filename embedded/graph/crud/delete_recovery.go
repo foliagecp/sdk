@@ -60,8 +60,13 @@ func deletionKeysRemain(ctx *sfPlugins.StatefunContextProcessor, keys []string) 
 // An incoming anchor may outlive a retargeted edge with the same name.
 // Remove only the old endpoint's evidence in that case; never follow the name
 // blindly and delete the live replacement edge.
+//
+// The edge lock guards it, not the owner vertex: an operation on this link
+// holds the owner before it takes the edge, and the caller may hold target, so
+// locking the owner here took the two vertices in the opposite order
+// (lock_order.go, PRENT-974). Every writer of the link's keys takes this edge.
 func deleteIncomingLocalResidue(ctx *sfPlugins.StatefunContextProcessor, target, owner, name string, opTime int64, opStack *easyjson.JSON) error {
-	operationKeysMutexLock(ctx, []string{owner, target}, true, opTime)
+	operationKeysMutexLock(ctx, []string{edgeLockKey(owner, name)}, true, opTime)
 	defer operationKeysMutexUnlock(ctx)
 	c := ctx.Domain.Cache()
 	inKey := fmt.Sprintf(InLinkKeyPrefPattern+KeySuff2Pattern, target, owner, name)
@@ -149,11 +154,8 @@ func recoverVertexDeleteResidue(ctx *sfPlugins.StatefunContextProcessor, id stri
 				return fmt.Errorf("residual remote link cleanup failed: %s", m.Details)
 			}
 		}
-		keys := []string{id}
-		if ctx.Domain.GetDomainFromObjectID(e.to) == ctx.Domain.Name() {
-			keys = append(keys, e.to)
-		}
-		operationKeysMutexLock(ctx, keys, true, opTime)
+		// The edge, not the vertices: see deleteIncomingLocalResidue.
+		operationKeysMutexLock(ctx, []string{edgeLockKey(id, e.name)}, true, opTime)
 		edgeKeys := deletionEdgeKeys(ctx, id, e.to, e.name, e.kind)
 		if deletionKeysAreStale(ctx, edgeKeys, opTime) {
 			operationKeysMutexUnlock(ctx)
