@@ -90,3 +90,26 @@ func Test_KeyMutex_RLockTimeout_SharedAndTimeout(t *testing.T) {
 	km.RUnlock("k")
 	km.RUnlock("k")
 }
+
+// TryLock takes a free key, refuses a held one without waiting, and leaves no
+// entry behind when it refuses.
+func Test_KeyMutex_TryLock(t *testing.T) {
+	km := NewKeyMutex()
+	if !km.TryLock("k") {
+		t.Fatal("expected to take a free key")
+	}
+	if km.TryLock("k") {
+		t.Fatal("took a key that is held")
+	}
+	if n := km.EntryCountForTest(); n != 1 {
+		t.Fatalf("a refused TryLock must not keep a reference: %d entries", n)
+	}
+	km.Unlock("k")
+	if n := km.EntryCountForTest(); n != 0 {
+		t.Fatalf("entries left after unlock: %d", n)
+	}
+	if !km.TryLock("k") {
+		t.Fatal("expected to take the key again after release")
+	}
+	km.Unlock("k")
+}

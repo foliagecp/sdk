@@ -380,6 +380,7 @@ func (wp *SFWorkerPool) DropPendingTasks() (dropped int) {
 		select {
 		case task := <-wp.taskQueue:
 			dropped++
+			task.Msg.Data.markTaken()
 			wp.ft.TokenRelease()
 			if task.Msg.Data.AckCallback != nil {
 				// do not try to redeliver
@@ -397,6 +398,7 @@ func (wp *SFWorkerPool) DropPendingTasks() (dropped int) {
 			select {
 			case msg := <-ch:
 				dropped++
+				msg.markTaken()
 				wp.ft.TokenRelease()
 				if msg.AckCallback != nil {
 					// do not try to redeliver

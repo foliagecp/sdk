@@ -31,7 +31,18 @@ type FunctionType struct {
 	idHandlersChannel     sync.Map
 	idKeyMutex            *system.KeyMutex
 	idHandlersLastMsgTime sync.Map
-	contextProcessors     sync.Map
+
+	// Messages whose id had its handler running when they arrived (the
+	// handler holds idKeyMutex for its whole run). Each such id has one
+	// goroutine that takes them in arrival order, waits for the handler and
+	// dispatches them; the subscription that delivered them goes on to the
+	// next message meanwhile. See deliverMsg.
+	idWaitMu    sync.Mutex
+	idWaitCond  *sync.Cond // on idWaitMu; created with idWaiting
+	idWaiting   map[string]*idWaitQueue
+	idWaitCount int // messages in all idWaiting queues
+
+	contextProcessors sync.Map
 
 	// saltedCtxIndex tracks contexts stored under SALTED ids: unsalted origId
 	// -> *sync.Map(full salted id -> struct{}). A salted invocation
@@ -50,8 +61,8 @@ type FunctionType struct {
 	saltedCtxIndexOnce sync.Once
 
 	// activeIDChannels mirrors the live entry count of idHandlersChannel.
-	// Channels are created in exactly one place (sendMsg, under the per-id
-	// key mutex) and deleted in exactly one place (gc, under the same lock),
+	// Channels are created in exactly one place (enqueueMsgLocked, under the
+	// per-id key mutex) and deleted in exactly one place (gc, under the same lock),
 	// so the incremental counter is exact. The ft_active_id_channels gauge
 	// used to be computed with a full idHandlersChannel.Range on EVERY
 	// NATS-delivered message; under a stream of fresh (salted `id===hash`)
@@ -389,25 +400,169 @@ func (ft *FunctionType) TokenCapacity() int {
 	return ft.tokens.Capacity
 }
 
+// idWaitLimit bounds the messages waiting in idWaiting queues of one function
+// type. Up to it a message whose id is busy does not hold up the subscription;
+// past it the subscription waits, as it did for every busy id before. The
+// waiting messages used to sit in the subscription's own buffer instead.
+// Atomic: a test lowers it while other runtimes of the process may run.
+var idWaitLimit atomic.Int64
+
+func init() { idWaitLimit.Store(4096) }
+
+type idWaitQueue struct {
+	msgs []FunctionTypeMsg
+}
+
+// sendMsg dispatches a message once the handler of its id is not running. It
+// waits for that handler; a subscription must use deliverMsg instead.
 func (ft *FunctionType) sendMsg(originId string, msg FunctionTypeMsg) {
 	id := ft.runtime.Domain.CreateObjectIDWithThisDomain(originId, false)
+	if !ft.admitMsg(id, msg) {
+		return
+	}
+	ft.idKeyMutex.Lock(id)
+	ft.enqueueMsgLocked(id, msg)
+}
 
+// deliverMsg dispatches a message a subscription of this function type has
+// delivered. A subscription calls it for one message at a time, for every id
+// of the type, so it must not wait for the handler of the message's id: the
+// messages of all the other ids would wait behind it. When that handler is
+// running the message waits for it in a goroutine of its id, behind the
+// messages of the same id that already wait there, and is then dispatched
+// exactly as it would have been on arrival.
+func (ft *FunctionType) deliverMsg(originId string, msg FunctionTypeMsg) {
+	id := ft.runtime.Domain.CreateObjectIDWithThisDomain(originId, false)
+
+	ft.idWaitMu.Lock()
+	if ft.idWaiting == nil {
+		ft.idWaiting = map[string]*idWaitQueue{}
+		ft.idWaitCond = sync.NewCond(&ft.idWaitMu)
+	}
+	for {
+		q, waiting := ft.idWaiting[id]
+		// Nothing of this id waits, so this message is next in its line.
+		if !waiting && ft.idKeyMutex.TryLock(id) {
+			ft.idWaitMu.Unlock()
+			ft.dispatchMsgLocked(id, msg)
+			return
+		}
+		if int64(ft.idWaitCount) < idWaitLimit.Load() {
+			if !waiting {
+				q = &idWaitQueue{}
+				ft.idWaiting[id] = q
+				go ft.dispatchWaitingMsgs(id, q)
+			}
+			q.msgs = append(q.msgs, msg)
+			ft.idWaitCount++
+			ft.idWaitMu.Unlock()
+			return
+		}
+		ft.idWaitCond.Wait()
+	}
+}
+
+// dispatchWaitingMsgs dispatches the messages of one id that arrived while its
+// handler was running, in their order, each once the id's handler is done. A
+// message leaves the queue, and the count, only once it is dispatched. The
+// goroutine ends when none is left; a message arriving after that finds no
+// queue.
+func (ft *FunctionType) dispatchWaitingMsgs(id string, q *idWaitQueue) {
+	ft.idWaitMu.Lock()
+	for len(q.msgs) > 0 {
+		msg := q.msgs[0]
+		ft.idWaitMu.Unlock()
+
+		ft.idKeyMutex.Lock(id)
+		for ft.idChannelFullLocked(id) {
+			// The worker pool has not taken the messages dispatched before
+			// this one yet. A full channel refuses a message on arrival; this
+			// one has already waited for its turn, so it waits for room too.
+			ft.idKeyMutex.Unlock(id)
+			time.Sleep(time.Millisecond)
+			ft.idKeyMutex.Lock(id)
+		}
+		// The next message goes only once a worker has started this one.
+		// Two messages of one id in the pool at once both wait for the id's
+		// lock, and a lock does not keep the order of its waiters.
+		msg.taken = newMsgTaken()
+		wp := ft.sfWorkerPool.Load()
+		if ft.dispatchMsgLocked(id, msg) && wp != nil {
+			select {
+			case <-msg.taken.ch:
+			case <-wp.stopCh:
+			}
+		}
+
+		ft.idWaitMu.Lock()
+		q.msgs[0] = FunctionTypeMsg{}
+		q.msgs = q.msgs[1:]
+		ft.idWaitCount--
+		ft.idWaitCond.Broadcast()
+	}
+	delete(ft.idWaiting, id)
+	ft.idWaitMu.Unlock()
+}
+
+// idChannelFullLocked reports whether the channel of id is full while a working
+// worker pool will take from it. With no pool, or a stopped one, nothing will:
+// the message is then dispatched as on arrival. The caller holds idKeyMutex.
+func (ft *FunctionType) idChannelFullLocked(id string) bool {
+	wp := ft.sfWorkerPool.Load()
+	if wp == nil || wp.IsStopped() {
+		return false
+	}
+	v, ok := ft.idHandlersChannel.Load(id)
+	if !ok {
+		return false
+	}
+	ch := v.(chan FunctionTypeMsg)
+	return len(ch) >= cap(ch)
+}
+
+// waitingMsgCount is how many delivered messages are waiting for the handler
+// of their id (see deliverMsg).
+func (ft *FunctionType) waitingMsgCount() int {
+	ft.idWaitMu.Lock()
+	defer ft.idWaitMu.Unlock()
+	return ft.idWaitCount
+}
+
+// dispatchMsgLocked admits a message and puts it into the channel of its id
+// for the worker pool; false if it was refused instead. The caller holds
+// idKeyMutex for id; it is released here.
+func (ft *FunctionType) dispatchMsgLocked(id string, msg FunctionTypeMsg) bool {
+	if !ft.admitMsg(id, msg) {
+		ft.idKeyMutex.Unlock(id)
+		return false
+	}
+	return ft.enqueueMsgLocked(id, msg)
+}
+
+// admitMsg takes a token for a message, or refuses it: a passive runtime and a
+// function type out of tokens take no new tasks.
+func (ft *FunctionType) admitMsg(id string, msg FunctionTypeMsg) bool {
 	// In HA mode passive runtime must not enqueue new tasks
 	if ft.runtime.config.activePassiveMode && !ft.runtime.IsActiveInstance() {
 		if msg.RefusalCallback != nil {
 			msg.RefusalCallback(false) // try to redeliver
 		}
 		lg.Logf(lg.DebugLevel, sendMsgFuncErrorMsg, ft.name, id, "runtime is passive")
-		return
+		return false
 	}
 
 	if !ft.TokenTryAcquire() {
 		msg.RefusalCallback(true) // No redelivering cause system have no more scaling resources!
 		lg.Logf(lg.ErrorLevel, sendMsgFuncErrorMsg, ft.name, id, "no tokens left")
-		return
+		return false
 	}
+	return true
+}
 
-	ft.idKeyMutex.Lock(id)
+// enqueueMsgLocked puts an admitted message into the channel of its id; false
+// if the channel was full and the message was refused. The caller holds
+// idKeyMutex for id; it is released here.
+func (ft *FunctionType) enqueueMsgLocked(id string, msg FunctionTypeMsg) bool {
 	defer ft.idKeyMutex.Unlock(id)
 
 	var msgChannel chan FunctionTypeMsg
@@ -427,16 +582,19 @@ func (ft *FunctionType) sendMsg(originId string, msg FunctionTypeMsg) {
 		if wp := ft.sfWorkerPool.Load(); wp != nil {
 			wp.NotifyId(id)
 		}
+		return true
 	default:
 		ft.TokenRelease()
 		msg.RefusalCallback(false) // Can try to rediliver cause free tokens still exists, system have scaling resources
 		lg.Logf(lg.WarnLevel, sendMsgFuncErrorMsg, ft.name, id, "queue for current id is full")
+		return false
 	}
 }
 
 func (ft *FunctionType) workerTaskExecutor(id string, msg FunctionTypeMsg) {
 	id = ft.runtime.Domain.CreateObjectIDWithThisDomain(id, false)
 	ft.idKeyMutex.Lock(id)
+	msg.markTaken()
 	defer func() {
 		if r := recover(); r != nil {
 			lg.Logf(lg.ErrorLevel, "panic in workerTaskExecutor for %s:%s: %v", ft.name, id, r)

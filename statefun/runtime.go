@@ -1107,6 +1107,7 @@ func (r *Runtime) collectGarbage() {
 			(running > 0 ||
 				activeWorkers > 0 ||
 				taskQueueLen > 0 ||
+				ft.waitingMsgCount() > 0 ||
 				(int64(ft.lastMsgTimeNs.Load())+int64(r.config.functionTypeIDLifetimeMs*1000*1000) > system.GetCurrentTimeNs())) {
 			lg.GetLogger().Debugf(context.TODO(), "for function %s is running=%d, is active=%d", ft.name, running, activeWorkers)
 			functionsReadyForStop = false

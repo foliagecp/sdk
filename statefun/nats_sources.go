@@ -199,7 +199,7 @@ func handleNatsMsg(ft *FunctionType, msg *nats.Msg, requestReply bool) (err erro
 	}
 	// ------------------------------------------------
 
-	ft.sendMsg(id, functionMsg)
+	ft.deliverMsg(id, functionMsg)
 
 	return
 }

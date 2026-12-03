@@ -126,6 +126,18 @@ func (k *KeyMutex) Lock(key interface{}) {
 	k.acquire(key).mu.Lock()
 }
 
+// TryLock acquires the exclusive (write) lock for the key only if it is free
+// at once. Returns true if acquired (caller must Unlock), false otherwise
+// (caller must NOT Unlock).
+func (k *KeyMutex) TryLock(key interface{}) bool {
+	rm := k.acquire(key)
+	if rm.mu.TryLock() {
+		return true
+	}
+	k.release(key, rm)
+	return false
+}
+
 // LockTimeout acquires an exclusive (write) lock for the key, giving up after
 // `timeout` if it cannot be obtained. Returns true if acquired (caller must
 // Unlock), false on timeout (caller must NOT Unlock). It bounds how long a
