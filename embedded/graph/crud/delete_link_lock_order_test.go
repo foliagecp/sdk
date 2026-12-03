@@ -137,23 +137,44 @@ func (s *DeleteLinkLockOrderTestSuite) Test_ObjectDeleteAndIncomingLinkDelete() 
 
 // B is deleted while the link A→B is created: the link either never appears
 // or is removed with B.
+//
+// The client gives each operation its time (op_time) before sending it; the
+// operation takes its locks when it arrives. When the create is given the
+// later time but takes B first, it writes B's in-link with a time later than
+// the delete's, and the delete is refused as the older of the two ("stale
+// vertex deletion", deletionKeysAreStale) before it changes anything. That
+// outcome is right: the link must then be whole, and a new delete removes B
+// with it. A loaded host reaches it about once in a few hundred runs.
 func (s *DeleteLinkLockOrderTestSuite) Test_ObjectDeleteAndIncomingLinkCreate() {
 	s.start()
 	const what = "ObjectDelete(B) with ObjectsLinkCreate(A, B)"
+	c := s.Runtime().Domain.Cache()
+	refused := 0
 	for i := 0; i < lockOrderIterations; i++ {
 		a, b := fmt.Sprintf("a_ilc_%03d", i), fmt.Sprintf("b_ilc_%03d", i)
 		s.Require().NoError(s.cmdb.ObjectCreate(a, "lo_a"))
 		s.Require().NoError(s.cmdb.ObjectCreate(b, "lo_b"))
 
 		before := crud.GraphKeyLockTimeoutsForTest()
-		eDel, _ := together(
+		eDel, eLink := together(
 			func() error { return s.cmdb.ObjectDelete(b) },
 			func() error { return s.cmdb.ObjectsLinkCreate(a, b, "l", nil) }, // refused once B is gone
 		)
 		s.requireNoLockGaveUp(before, what, i)
+		if eDel != nil && strings.Contains(eDel.Error(), "stale vertex deletion") {
+			refused++
+			s.Require().NoErrorf(eLink, "%s, run %d: the delete was refused as older than the link create, which failed", what, i)
+			aID, bID := s.SetThisDomainPreffix(a), s.SetThisDomainPreffix(b)
+			s.Require().NotEmptyf(c.GetKeysByPattern(fmt.Sprintf(crud.InLinkKeyPrefPattern+"%s.>", bID, aID)),
+				"%s, run %d: the delete was refused as older than the link create, but B holds no in-link of A", what, i)
+			assertObjectConsistent(s.T(), c, aID)
+			assertObjectConsistent(s.T(), c, bID)
+			eDel = s.cmdb.ObjectDelete(b)
+		}
 		s.Require().NoErrorf(eDel, "%s, run %d: the object delete failed", what, i)
 		s.requireNoLinkTo(a, b, what, i)
 	}
+	s.T().Logf("%d of %d deletes were refused as older than the link create and repeated", refused, lockOrderIterations)
 }
 
 // B is deleted while the link A→B is updated.
