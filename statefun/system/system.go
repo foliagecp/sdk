@@ -556,8 +556,68 @@ func BytesToBool(data []byte) bool {
 	return data[0] != 0
 }
 
+var (
+	// lastTimeNs is the last value GetCurrentTimeNs returned in this process.
+	lastTimeNs atomic.Int64
+	// wallClockShiftNs moves the wall clock GetCurrentTimeNs reads; only
+	// ShiftWallClockForTest sets it.
+	wallClockShiftNs atomic.Int64
+	// clockBehind is set while the wall clock is behind lastTimeNs by more
+	// than clockStepBackWarnNs, so that one step back is logged once.
+	clockBehind atomic.Bool
+	// clockStepBackWarnings counts the steps back that were logged.
+	clockStepBackWarnings atomic.Int64
+)
+
+const clockStepBackWarnNs = int64(time.Second)
+
+// GetCurrentTimeNs returns the wall clock in nanoseconds, and a value greater
+// than every value it returned before in this process.
+//
+// Operation times (op_time) and the times of cache writes come from here, and
+// the graph keeps, for every key, the write with the latest time. The wall
+// clock can step back: a virtual machine whose clock is synced to its host's,
+// or an NTP step. Then an operation sent after another got an earlier time:
+// a restore that came after a delete answered ok and changed nothing, and the
+// next delete was refused as stale. So while the wall clock is behind the last
+// value returned, each call returns that value plus one nanosecond, and once
+// the wall clock passes it, the wall clock again. The value is ahead of the
+// wall clock by at most the step back; it never runs away, as a call takes
+// far more than a nanosecond. Two calls never return the same value, so two
+// operations of one process never tie.
+//
+// The order holds within one process. Operations stamped by different hosts
+// are ordered by their wall clocks, as before.
 func GetCurrentTimeNs() int64 {
-	return time.Now().UnixNano()
+	now := time.Now().UnixNano() + wallClockShiftNs.Load()
+	for {
+		last := lastTimeNs.Load()
+		next := now
+		if next <= last {
+			next = last + 1
+		}
+		if !lastTimeNs.CompareAndSwap(last, next) {
+			continue
+		}
+		if next-now > clockStepBackWarnNs {
+			if clockBehind.CompareAndSwap(false, true) {
+				clockStepBackWarnings.Add(1)
+				lg.Logf(lg.WarnLevel,
+					"the wall clock went back by %s; operation times continue from the last one until the clock catches up",
+					time.Duration(next-now))
+			}
+		} else if next == now && clockBehind.Load() {
+			clockBehind.Store(false)
+		}
+		return next
+	}
+}
+
+// ShiftWallClockForTest moves the wall clock GetCurrentTimeNs reads by d
+// (negative: a step back) and returns the call that moves it back.
+func ShiftWallClockForTest(d time.Duration) (undo func()) {
+	wallClockShiftNs.Add(int64(d))
+	return func() { wallClockShiftNs.Add(-int64(d)) }
 }
 
 func GetUniqueStrID() string {
