@@ -70,9 +70,43 @@ func deleteIncomingLocalResidue(ctx *sfPlugins.StatefunContextProcessor, target,
 	defer operationKeysMutexUnlock(ctx)
 	c := ctx.Domain.Cache()
 	inKey := fmt.Sprintf(InLinkKeyPrefPattern+KeySuff2Pattern, target, owner, name)
+	keys, kind, linked := incomingLinkDeletionKeys(ctx, target, owner, name)
+	if deletionKeysAreStale(ctx, keys, opTime) {
+		return fmt.Errorf("stale incoming-link deletion: %s", name)
+	}
+	// The body goes with the keys below; capture it first so link-delete
+	// triggers of a cascaded deletion still carry old_body.
+	var oldLinkBody *easyjson.JSON
+	if linked && opStack != nil {
+		oldLinkBody, _ = c.GetValueJSON(fmt.Sprintf(OutLinkBodyKeyPrefPattern+KeySuff1Pattern, owner, name))
+	}
+	// Keep the incoming anchor until all other removals have succeeded.
+	for _, key := range keys[1:] {
+		if !deleteRecoveryKey(ctx, key, opTime) {
+			return fmt.Errorf("incoming-link cleanup was refused: %s", name)
+		}
+	}
+	if !deleteRecoveryKey(ctx, inKey, opTime) {
+		return fmt.Errorf("incoming-link anchor cleanup was refused: %s", name)
+	}
+	if linked {
+		if kind == TO_TYPELINK {
+			cacheDeleteObjectType(owner)
+		}
+		addLinkOpToOpStack(opStack, "functions.graph.api.link.delete", owner, target, name, kind, oldLinkBody, nil)
+	}
+	return nil
+}
+
+// incomingLinkDeletionKeys lists the keys deleteIncomingLocalResidue removes
+// for the incoming link of target from owner named name, the anchor first.
+// linked reports that owner's link of that name still points to target.
+func incomingLinkDeletionKeys(ctx *sfPlugins.StatefunContextProcessor, target, owner, name string) (keys []string, kind string, linked bool) {
+	c := ctx.Domain.Cache()
+	inKey := fmt.Sprintf(InLinkKeyPrefPattern+KeySuff2Pattern, target, owner, name)
 	oldKind, _ := c.GetValue(inKey)
 	kind, to, found := resolveOutLinkByName(ctx, owner, name)
-	keys := []string{inKey}
+	keys = []string{inKey}
 	if found && to == target {
 		keys = append(keys, deletionEdgeKeys(ctx, owner, target, name, kind)...)
 	} else if !found {
@@ -85,31 +119,39 @@ func deleteIncomingLocalResidue(ctx *sfPlugins.StatefunContextProcessor, target,
 			keys = append(keys, oldPair)
 		}
 	}
-	if deletionKeysAreStale(ctx, keys, opTime) {
-		return fmt.Errorf("stale incoming-link deletion: %s", name)
-	}
-	// The body goes with the keys below; capture it first so link-delete
-	// triggers of a cascaded deletion still carry old_body.
-	var oldLinkBody *easyjson.JSON
-	if found && to == target && opStack != nil {
-		oldLinkBody, _ = c.GetValueJSON(fmt.Sprintf(OutLinkBodyKeyPrefPattern+KeySuff1Pattern, owner, name))
-	}
-	// Keep the incoming anchor until all other removals have succeeded.
-	for _, key := range keys[1:] {
-		if !deleteRecoveryKey(ctx, key, opTime) {
-			return fmt.Errorf("incoming-link cleanup was refused: %s", name)
+	return keys, kind, found && to == target
+}
+
+// vertexDeletionKeys lists the keys the deletion of id checks before it
+// removes them: the vertex and its own link keys, and for each link whose
+// other end is in this domain, that end's keys of the link too.
+//
+// The deletion checks them all before it removes anything. The other end's
+// keys are written by operations on the link that never touch the deleted
+// vertex's keys: an update of A→B writes only A's side. A deletion of B stamped
+// before such an update but reaching B after it found the newer link body only
+// on reaching A→B, and stopped there with B's other links, the one to its type
+// among them, already removed (PRENT-974). While ObjectDelete holds the vertex
+// no operation on its links can write any of these keys (lock_order.go), so
+// nothing newer appears between this check and the removal.
+func vertexDeletionKeys(ctx *sfPlugins.StatefunContextProcessor, id string) []string {
+	c := ctx.Domain.Cache()
+	keys := append(vertexLinkResidue(ctx, id), id)
+	for _, bodyKey := range c.GetKeysByPattern(fmt.Sprintf(OutLinkBodyKeyPrefPattern+KeySuff1Pattern, id, ">")) {
+		name := bodyKey[strings.LastIndex(bodyKey, ".")+1:]
+		if kind, to, ok := resolveOutLinkByName(ctx, id, name); ok && ctx.Domain.GetDomainFromObjectID(to) == ctx.Domain.Name() {
+			keys = append(keys, deletionEdgeKeys(ctx, id, to, name, kind)...)
 		}
 	}
-	if !deleteRecoveryKey(ctx, inKey, opTime) {
-		return fmt.Errorf("incoming-link anchor cleanup was refused: %s", name)
-	}
-	if found && to == target {
-		if kind == TO_TYPELINK {
-			cacheDeleteObjectType(owner)
+	for _, inKey := range c.GetKeysByPattern(fmt.Sprintf(InLinkKeyPrefPattern+KeySuff1Pattern, id, ">")) {
+		tokens := strings.Split(inKey, ".")
+		owner, name := tokens[len(tokens)-2], tokens[len(tokens)-1]
+		if ctx.Domain.GetDomainFromObjectID(owner) == ctx.Domain.Name() {
+			linkKeys, _, _ := incomingLinkDeletionKeys(ctx, id, owner, name)
+			keys = append(keys, linkKeys...)
 		}
-		addLinkOpToOpStack(opStack, "functions.graph.api.link.delete", owner, target, name, kind, oldLinkBody, nil)
 	}
-	return nil
+	return keys
 }
 
 // The ordinary body-key walk cannot reach a bare target, ltype or index entry.

@@ -763,7 +763,7 @@ func LLAPIVertexDelete(_ sfPlugins.StatefunExecutor, ctx *sfPlugins.StatefunCont
 		om.AggregateOpMsg(sfMediators.OpMsgFailed(details))
 		system.MsgOnErrorReturn(om.ReplyWithData(resultWithOpStack(nil, opStack).GetPtr()))
 	}
-	if deletionKeysAreStale(ctx, append(vertexLinkResidue(ctx, selfID), selfID), opTime) {
+	if deletionKeysAreStale(ctx, vertexDeletionKeys(ctx, selfID), opTime) {
 		failDelete("stale vertex deletion: newer values are present")
 		return
 	}

@@ -32,6 +32,8 @@ import (
 	"github.com/foliagecp/easyjson"
 	"github.com/foliagecp/sdk/clients/go/db"
 	"github.com/foliagecp/sdk/embedded/graph/crud"
+	sfPlugins "github.com/foliagecp/sdk/statefun/plugins"
+	"github.com/foliagecp/sdk/statefun/system"
 	"github.com/foliagecp/sdk/statefun/test"
 	"github.com/stretchr/testify/suite"
 )
@@ -177,10 +179,16 @@ func (s *DeleteLinkLockOrderTestSuite) Test_ObjectDeleteAndIncomingLinkCreate() 
 	s.T().Logf("%d of %d deletes were refused as older than the link create and repeated", refused, lockOrderIterations)
 }
 
-// B is deleted while the link A→B is updated.
+// B is deleted while the link A→B is updated. As with the create above, the
+// update may be stamped after the delete and reach the link first; the delete
+// is then refused as the older of the two, before it changes anything
+// (Test_ObjectDeleteOlderThanIncomingLinkUpdate), and a repeated delete
+// succeeds.
 func (s *DeleteLinkLockOrderTestSuite) Test_ObjectDeleteAndIncomingLinkUpdate() {
 	s.start()
 	const what = "ObjectDelete(B) with ObjectsLinkUpdate(A, B)"
+	c := s.Runtime().Domain.Cache()
+	refused := 0
 	for i := 0; i < lockOrderIterations; i++ {
 		a, b := fmt.Sprintf("a_ilu_%03d", i), fmt.Sprintf("b_ilu_%03d", i)
 		s.Require().NoError(s.cmdb.ObjectCreate(a, "lo_a"))
@@ -189,14 +197,73 @@ func (s *DeleteLinkLockOrderTestSuite) Test_ObjectDeleteAndIncomingLinkUpdate() 
 
 		body := easyjson.NewJSONObjectWithKeyValue("run", easyjson.NewJSON(i))
 		before := crud.GraphKeyLockTimeoutsForTest()
-		eDel, _ := together(
+		eDel, eLink := together(
 			func() error { return s.cmdb.ObjectDelete(b) },
-			func() error { return s.cmdb.ObjectsLinkUpdate(a, b, nil, body, false) },
+			func() error { return s.cmdb.ObjectsLinkUpdate(a, b, nil, body, false) }, // fails once B is gone
 		)
 		s.requireNoLockGaveUp(before, what, i)
+		if eDel != nil && strings.Contains(eDel.Error(), "stale vertex deletion") {
+			refused++
+			s.Require().NoErrorf(eLink, "%s, run %d: the delete was refused as older than the link update, which failed", what, i)
+			aID, bID := s.SetThisDomainPreffix(a), s.SetThisDomainPreffix(b)
+			s.Require().NotEmptyf(c.GetKeysByPattern(fmt.Sprintf(crud.InLinkKeyPrefPattern+"%s.>", bID, aID)),
+				"%s, run %d: the delete was refused as older than the link update, but B holds no in-link of A", what, i)
+			read, err := s.cmdb.ObjectRead(b)
+			s.Require().NoErrorf(err, "%s, run %d: B does not read after the refused delete", what, i)
+			s.Require().Equalf("lo_b", read.GetByPath("type").AsStringDefault(""), "%s, run %d: B lost its type in the refused delete", what, i)
+			assertObjectConsistent(s.T(), c, aID)
+			assertObjectConsistent(s.T(), c, bID)
+			eDel = s.cmdb.ObjectDelete(b)
+		}
 		s.Require().NoErrorf(eDel, "%s, run %d: the object delete failed", what, i)
 		s.requireNoLinkTo(a, b, what, i)
 	}
+	s.T().Logf("%d of %d deletes were refused as older than the link update and repeated", refused, lockOrderIterations)
+}
+
+// The runs of Test_ObjectDeleteAndIncomingLinkUpdate that failed at acceptance
+// on 2026-12-04, made certain: the delete of B is stamped before the update of
+// A→B but reaches B after it. The update never takes B's own keys, only A's
+// side of the link, so the delete is the older of the two on that link and is
+// refused. It must be refused before it changes anything: it used to remove
+// B's outgoing links, the one to B's type among them, and stop at A→B.
+func (s *DeleteLinkLockOrderTestSuite) Test_ObjectDeleteOlderThanIncomingLinkUpdate() {
+	s.start()
+	c := s.Runtime().Domain.Cache()
+	const a, b = "a_olu", "b_olu"
+	s.Require().NoError(s.cmdb.ObjectCreate(a, "lo_a"))
+	s.Require().NoError(s.cmdb.ObjectCreate(b, "lo_b"))
+	s.Require().NoError(s.cmdb.ObjectsLinkCreate(a, b, "l", nil))
+
+	deleteTime := system.GetCurrentTimeNs()
+	body := easyjson.NewJSONObjectWithKeyValue("updated", easyjson.NewJSON(true))
+	s.Require().NoError(s.cmdb.ObjectsLinkUpdate(a, b, nil, body, false))
+
+	ids := []string{a, b, "lo_a", "lo_b", crud.BUILT_IN_OBJECTS}
+	keys := func() []string {
+		var all []string
+		for _, id := range ids {
+			id = s.SetThisDomainPreffix(id)
+			if c.Exists(id) {
+				all = append(all, id)
+			}
+			all = append(all, c.GetKeysByPattern(id+".>")...)
+		}
+		return all
+	}
+	before := keys()
+
+	payload := easyjson.NewJSONObjectWithKeyValue("op_time", easyjson.NewJSON(deleteTime))
+	res, err := s.Request(sfPlugins.AutoRequestSelect, "functions.cmdb.api.object.delete", b, &payload, nil)
+	s.Require().NoError(err)
+	status, details := res.GetByPath("status").AsStringDefault(""), res.GetByPath("details").AsStringDefault("")
+	s.Require().Equalf("failed", status, "a delete older than the link update must be refused: %s", details)
+	s.Require().ElementsMatchf(before, keys(), "the refused delete (%s) changed the graph", details)
+	assertObjectConsistent(s.T(), c, s.SetThisDomainPreffix(a))
+	assertObjectConsistent(s.T(), c, s.SetThisDomainPreffix(b))
+
+	s.Require().NoError(s.cmdb.ObjectDelete(b), "the repeated delete failed")
+	s.requireNoLinkTo(a, b, "a repeated delete after a refused one", 0)
 }
 
 // B is deleted while its own link B→C is deleted, C sorting before B: the same
