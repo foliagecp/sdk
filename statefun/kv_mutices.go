@@ -5,144 +5,113 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
+	customNatsKv "github.com/foliagecp/sdk/embedded/nats/kv"
 	lg "github.com/foliagecp/sdk/statefun/logger"
-
 	"github.com/foliagecp/sdk/statefun/system"
 	"github.com/nats-io/nats.go"
 )
 
-var (
-	//keyValueMutexOperationMutex sync.Mutex
-	kwWatchMutex   sync.Mutex
-	ErrMutexLocked = errors.New("mutex is locked")
-)
+var ErrMutexLocked = errors.New("mutex is locked")
 
-// KeyMutexLock
-// errorOnLocked - if mutex is already locked, exit with error (do not wait for unlocking)
+// KeyMutexLock acquires a lease or, if errorOnLocked is set, returns ErrMutexLocked.
 func KeyMutexLock(ctx context.Context, runtime *Runtime, key string, errorOnLocked bool) (uint64, error) {
 	le := lg.GetLogger()
-	kv := runtime.Domain.kv
-	mutexMereLock := func(entry nats.KeyValueEntry, now int64) (uint64, error) {
-		// Try to lock mutex by updating it with current time value using revision obtained during last Get
-		lockRevisionID, err := kv.Update(entry.Key(), system.Int64ToBytes(now), entry.Revision())
-		if err != nil { // If no error appeared
-			if strings.Contains(err.Error(), "nats: wrong last sequence") { // If error "wrong revision" appeared
-				//le.Tracef(lg.ErrorLevel, "%s: ERROR mutexMereLock: tried to lock with wrong revisionId", caller)
-				return 0, nil
-			}
-			return 0, err // Terminate with error
-		}
-		le.Tracef(ctx, "Locked %s", entry.Key())
-		return lockRevisionID, nil // Successfully locked
-	}
-	getKeyWatch := func(keyMutex string) (nats.KeyWatcher, error) {
-		kwWatchMutex.Lock()
-		return kv.Watch(keyMutex, nats.IgnoreDeletes())
-	}
-	releaseKeyWatch := func(w nats.KeyWatcher) {
-		system.MsgOnErrorReturn(w.Stop())
-		kwWatchMutex.Unlock()
-	}
-	mutexWaitForUnlock := func(keyMutex string) {
-		for {
-			if w, err := getKeyWatch(keyMutex); err == nil {
-				entry := <-w.Updates()
-				if entry != nil {
-					lockTime := system.BytesToInt64(entry.Value())
-					if lockTime == 0 {
-						releaseKeyWatch(w)
-						return
-					}
-					if lockTime+int64(runtime.config.kvMutexLifeTimeSec)*int64(time.Second) < system.GetCurrentTimeNs() {
-						le.Trace(ctx, "Waiting for unlock done (mutex is dead)")
-						releaseKeyWatch(w)
-						return
-					}
-				}
-				releaseKeyWatch(w)
-			} else {
-				le.Errorf(ctx, "KeyMutexLock kv.Watch error %s", err)
-			}
-			// Maybe sleep is needed to prevent to often kv.Watch
-			// time.Sleep(100 * time.Microsecond)
-		}
-	}
-
+	dm := runtime.Domain
 	keyMutex := key + ".mutex"
 	le.Tracef(ctx, "Locking %s", keyMutex)
-	for {
-		now := system.GetCurrentTimeNs()
-
-		entry, err := kv.Get(keyMutex) // Getting last mutex state for key
-		if err != nil {
-			if errors.Is(err, nats.ErrKeyNotFound) {
-				// First-ever lock on this key: atomic create-if-absent. Losing
-				// the race (someone created the entry between our Get and this
-				// Create) means the lock is fresh and theirs — re-read and take
-				// the locked path.
-				lockRevisionID, cerr := kv.Create(keyMutex, system.Int64ToBytes(now))
-				if cerr == nil {
-					le.Tracef(ctx, "Locked %s", keyMutex)
-					return lockRevisionID, nil
-				}
-				if errors.Is(cerr, nats.ErrKeyExists) {
-					continue
-				}
-				return 0, cerr
+	// Only one blocking caller per local key needs a broker consumer. Other
+	// keys and nonblocking callers can proceed independently.
+	if !errorOnLocked {
+		done := make(chan struct{})
+		for {
+			active, waiting := dm.mutexWaiters.LoadOrStore(keyMutex, done)
+			if !waiting {
+				defer func() {
+					dm.mutexWaiters.Delete(keyMutex)
+					close(done)
+				}()
+				break
 			}
+			select {
+			case <-active.(chan struct{}):
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			}
+		}
+	}
+	ttl := int64(runtime.config.kvMutexLifeTimeSec) * int64(time.Second)
+	for {
+		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-
-		lockTime := system.BytesToInt64(entry.Value())
-		if lockTime == 0 { // Mutex is ready to be locked
-			revId, err := mutexMereLock(entry, now)
-			if revId == 0 && err == nil { // Did not succeed in locking, other lock was faster
+		entry, err := customNatsKv.KVGet(dm.js, dm.kv, keyMutex)
+		now := system.GetCurrentTimeNs()
+		if errors.Is(err, nats.ErrKeyNotFound) {
+			rev, err := customNatsKv.KVCreate(dm.js, dm.kv, keyMutex, system.Int64ToBytes(now))
+			if errors.Is(err, nats.ErrKeyExists) {
 				continue
 			}
-			return revId, err
-		} else if lockTime+int64(runtime.config.kvMutexLifeTimeSec)*int64(time.Second) < now { // Mutex was locked by someone else and its lock is too old
-			// Expired foreign lock: seize it with the SAME compare-and-swap as
-			// a free one — an Update against the revision we just read. The
-			// previous takeover did an unconditional kv.Put, so every
-			// concurrent contender "won" (each overwrote the other; the loser
-			// learned only on its next refresh tick, after having grabbed
-			// per-function locks in the meantime — the ha-3-node failover
-			// cascade), and a Put pending from an earlier loop iteration could
-			// even stomp a FRESH lock legitimately taken in between. With CAS
-			// exactly one contender wins; the rest re-read and see a fresh
-			// foreign lock.
-			le.Warnf(ctx, "Context mutex for key=%s is too old, will be unlocked!", key)
-			revId, err := mutexMereLock(entry, now)
-			if revId == 0 && err == nil { // lost the takeover race
-				continue
+			if err == nil {
+				le.Tracef(ctx, "Locked %s", keyMutex)
 			}
-			return revId, err
+			return rev, err
 		}
-
+		if err != nil {
+			return 0, err
+		}
+		lockTime := system.BytesToInt64(entry.Value())
+		expires := lockTime + ttl
+		if lockTime == 0 || expires <= now {
+			if lockTime != 0 {
+				le.Warnf(ctx, "Taking over expired context mutex for key=%s", key)
+			}
+			rev, err := customNatsKv.KVUpdate(dm.js, dm.kv, keyMutex, system.Int64ToBytes(now), entry.Revision())
+			if errors.Is(err, nats.ErrKeyExists) {
+				continue
+			}
+			if err == nil {
+				le.Tracef(ctx, "Locked %s", keyMutex)
+			}
+			return rev, err
+		}
 		if errorOnLocked {
 			return 0, ErrMutexLocked
 		}
-		mutexWaitForUnlock(keyMutex)
+		if err := waitForMutexChange(ctx, dm, entry, expires); err != nil {
+			return 0, err
+		}
 	}
 }
 
-// ErrMutexRevisionViolated is returned by KeyMutexLockUpdate when the lock
-// entry in KV no longer carries our last-known revision id. That means some
-// other instance ran the lock-takeover path (mutexResetLock) and the lock is
-// now legitimately theirs; we must NOT try to overwrite it back, because
-// that would re-introduce a split-brain window where both instances think
-// they are active.
+// A release or refresh wakes the waiter. Expiry needs a timer because it does
+// not itself write anything to KV. In either case acquisition retries by CAS.
+func waitForMutexChange(ctx context.Context, dm *Domain, entry nats.KeyValueEntry, expires int64) error {
+	sub, err := customNatsKv.KVWatchKeyAfter(dm.js, dm.kv, entry.Key(), entry.Revision())
+	if err != nil {
+		return err
+	}
+	defer sub.Unsubscribe()
+	wait, cancel := context.WithTimeout(ctx, time.Duration(expires-system.GetCurrentTimeNs()))
+	defer cancel()
+	_, err = sub.NextMsgWithContext(wait)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return ctx.Err()
+	}
+	return err
+}
+
+// ErrMutexRevisionViolated means the lease being renewed or released no
+// longer has the caller's revision. Another instance may now own the lock.
 var ErrMutexRevisionViolated = errors.New("mutex lock revision violated by another instance")
 
 func KeyMutexLockUpdate(ctx context.Context, runtime *Runtime, key string, lockRevisionID uint64) (uint64, error) {
 	le := lg.GetLogger()
-	kv := runtime.Domain.kv
+	dm := runtime.Domain
 
 	keyMutex := key + ".mutex"
-	entry, err := kv.Get(keyMutex)
+	entry, err := customNatsKv.KVGet(dm.js, dm.kv, keyMutex)
 	if err != nil {
 		return 0, err
 	}
@@ -161,7 +130,7 @@ func KeyMutexLockUpdate(ctx context.Context, runtime *Runtime, key string, lockR
 	if lockTime == 0 {
 		return 0, fmt.Errorf("Context mutex for key=%s was already unlocked", key)
 	}
-	revId, err := kv.Update(keyMutex, system.Int64ToBytes(system.GetCurrentTimeNs()), entry.Revision())
+	revId, err := customNatsKv.KVUpdate(dm.js, dm.kv, keyMutex, system.Int64ToBytes(system.GetCurrentTimeNs()), entry.Revision())
 	if err != nil {
 		return 0, err
 	}
@@ -229,22 +198,19 @@ func KeyMutexLockUpdateWithRetries(ctx context.Context, runtime *Runtime, key st
 
 func KeyMutexUnlock(ctx context.Context, runtime *Runtime, key string, lockRevisionID uint64) error {
 	le := lg.GetLogger()
-	kv := runtime.Domain.kv
-
-	//keyValueMutexOperationMutex.Lock()
-	//defer keyValueMutexOperationMutex.Unlock()
+	dm := runtime.Domain
 
 	keyMutex := key + ".mutex"
-	entry, err := kv.Get(keyMutex)
+	entry, err := customNatsKv.KVGet(dm.js, dm.kv, keyMutex)
 	if err != nil {
 		return err
 	}
-	if entry.Revision() != lockRevisionID {
-		le.Warnf(ctx, "Context mutex for key=%s with revision=%d was violated, new revision=%d!", key, lockRevisionID, entry.Revision())
-	}
 	lockTime := system.BytesToInt64(entry.Value())
 	if lockTime != 0 {
-		_, err := kv.Update(keyMutex, system.Int64ToBytes(0), entry.Revision())
+		if entry.Revision() != lockRevisionID {
+			return ErrMutexRevisionViolated
+		}
+		_, err := customNatsKv.KVUpdate(dm.js, dm.kv, keyMutex, system.Int64ToBytes(0), lockRevisionID)
 		if err != nil {
 			return err
 		}

@@ -272,11 +272,16 @@ func KVDeleteAsync(js nats.JetStreamContext, kv nats.KeyValue, key string) (nats
 // KVDeleteAtRevision publishes a delete marker only if revision is still
 // the last revision of this key.
 func KVDeleteAtRevision(js nats.JetStreamContext, kv nats.KeyValue, key string, revision uint64) error {
+	return KVDeleteMarker(js, kv, key, nats.ExpectLastSequencePerSubject(revision))
+}
+
+// KVDeleteMarker publishes a DEL and waits for its acknowledgement.
+func KVDeleteMarker(js nats.JetStreamContext, kv nats.KeyValue, key string, opts ...nats.PubOpt) error {
 	m, err := kvDeleteMarker(js, kv, key)
 	if err != nil {
 		return err
 	}
-	_, err = js.PublishMsg(m, nats.ExpectLastSequencePerSubject(revision))
+	_, err = js.PublishMsg(m, opts...)
 	return err
 }
 
@@ -474,26 +479,42 @@ func KVUpdate(js nats.JetStreamContext, kv nats.KeyValue, key string, value []by
 		return 0, nats.ErrInvalidKey
 	}
 
-	var b strings.Builder
-	if reflect.ValueOf(kv).Elem().FieldByName("useJSPfx").Bool() {
-		opts := reflect.ValueOf(js).Elem().FieldByName("opts")
-		if !opts.CanAddr() {
-			return 0, fmt.Errorf("KVUpdate error: js.opts == nil, cannot obtain js.opts.pre")
-		}
-		js_opts_pre := opts.Elem().FieldByName("pre").String()
-		b.WriteString(js_opts_pre)
-	}
-	b.WriteString(reflect.ValueOf(kv).Elem().FieldByName("pre").String())
-	b.WriteString(key)
-
-	m := nats.Msg{Subject: b.String(), Header: nats.Header{}, Data: value}
-	m.Header.Set(nats.ExpectedLastSubjSeqHdr, strconv.FormatUint(revision, 10))
-
-	pa, err := js.PublishMsg(&m)
+	subject, err := kvPutSubject(js, kv, key)
 	if err != nil {
 		return 0, err
 	}
-	return pa.Sequence, err
+	ack, err := js.Publish(subject, value, nats.ExpectLastSequencePerSubject(revision))
+	if err != nil {
+		return 0, err
+	}
+	return ack.Sequence, nil
+}
+
+// KVCreate atomically creates a key, including one whose last entry is a delete marker.
+func KVCreate(js nats.JetStreamContext, kv nats.KeyValue, key string, value []byte) (uint64, error) {
+	rev, err := KVUpdate(js, kv, key, value, 0)
+	if !errors.Is(err, nats.ErrKeyExists) {
+		return rev, err
+	}
+	entry, readErr := kv_get(js, kv, key, kvLatestRevision)
+	if errors.Is(readErr, nats.ErrKeyDeleted) {
+		return KVUpdate(js, kv, key, value, entry.Revision())
+	}
+	if readErr != nil && !errors.Is(readErr, nats.ErrKeyNotFound) {
+		return 0, readErr
+	}
+	return 0, err
+}
+
+// KVWatchKeyAfter subscribes to changes of one exact key after the observed revision.
+// Starting at the next stream sequence also covers a write made before the subscribe.
+// The caller must unsubscribe when it finishes waiting.
+func KVWatchKeyAfter(js nats.JetStreamContext, kv nats.KeyValue, key string, revision uint64) (*nats.Subscription, error) {
+	if !KeyValid(key) {
+		return nil, nats.ErrInvalidKey
+	}
+	return js.SubscribeSync(KVStoredSubject(kv, key), nats.BindStream(KVStreamName(kv)),
+		nats.OrderedConsumer(), nats.StartSequence(revision+1))
 }
 
 // Underlying entry.

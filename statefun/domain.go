@@ -84,8 +84,9 @@ type Domain struct {
 	kvSC                    streamConfig
 	traceSC                 streamConfig
 
-	kv    nats.KeyValue
-	cache *cache.Store
+	kv           nats.KeyValue
+	cache        *cache.Store
+	mutexWaiters sync.Map // mutex key -> channel closed when the local acquisition finishes
 
 	// protectedBodyFields is the effective list of protected top-level body
 	// keys, as published in the graph itself (the built-in `root` vertex).

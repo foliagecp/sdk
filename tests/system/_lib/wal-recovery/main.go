@@ -95,8 +95,8 @@ func seed(nc *nats.Conn, js nats.JetStreamContext) error {
 		return err
 	}
 	transactions := [][]cache.WALOp{
-		{put("baseline", "base"), put("value", "old"), put("deleted", "old")},
-		{put("value", "final"), {OpType: cache.OpTypeDelete, Key: "store.restoretest/deleted"}},
+		{put("baseline#key", "base"), put("value", "old"), put("deleted#key", "old")},
+		{put("value", "final"), {OpType: cache.OpTypeDelete, Key: "store.restoretest/deleted#key"}},
 		{put("tail", "present"), put("value.out.to.rel", "restoretest/target"), put("value.out.index.rel.type.kind", "")},
 	}
 	for i, ops := range transactions {
@@ -121,7 +121,7 @@ func seed(nc *nats.Conn, js nats.JetStreamContext) error {
 	if err != nil {
 		return err
 	}
-	if err = apply(kv, first); err != nil {
+	if err = apply(js, kv, first); err != nil {
 		return err
 	}
 	pending, err := sub.NextMsg(5 * time.Second)
@@ -138,18 +138,18 @@ func seed(nc *nats.Conn, js nats.JetStreamContext) error {
 	fmt.Println("Seeded complete KV baseline; WAL sequence 3 delivered and unacknowledged")
 	return nil
 }
-func apply(kv nats.KeyValue, msg *nats.Msg) error {
+func apply(js nats.JetStreamContext, kv nats.KeyValue, msg *nats.Msg) error {
 	var ops []cache.WALOp
 	if err := json.Unmarshal(msg.Data, &ops); err != nil {
 		return err
 	}
 	for _, op := range ops {
 		if op.OpType == cache.OpTypeDelete {
-			if err := kv.Delete(op.Key); err != nil {
+			if err := customNatsKv.KVDeleteMarker(js, kv, op.Key); err != nil {
 				return err
 			}
 		} else {
-			if _, err := kv.Put(op.Key, op.Value); err != nil {
+			if _, err := customNatsKv.KVPut(js, kv, op.Key, op.Value); err != nil {
 				return err
 			}
 		}
@@ -205,7 +205,7 @@ func crash(nc *nats.Conn, js nats.JetStreamContext, url, name string, legacy boo
 		if err != nil {
 			return err
 		}
-		if err = apply(kv, msg); err != nil {
+		if err = apply(js, kv, msg); err != nil {
 			return err
 		}
 	} else {
@@ -239,7 +239,7 @@ func crash(nc *nats.Conn, js nats.JetStreamContext, url, name string, legacy boo
 	if err != nil {
 		return err
 	}
-	entry, err := kv.Get("store.restoretest/value")
+	entry, err := customNatsKv.KVGet(js, kv, "store.restoretest/value")
 	if err != nil {
 		return err
 	}
@@ -292,7 +292,11 @@ func verify(nc *nats.Conn, js nats.JetStreamContext, url string, legacy bool) er
 	if legacy {
 		return fmt.Errorf("legacy orphan was silently accepted")
 	}
-	for key, value := range map[string]string{"baseline": "base", "value": "final", "tail": "present", "value.out.to.rel": "restoretest/target", "value.out.index.rel.type.kind": ""} {
+	kv, err := js.KeyValue(bucket)
+	if err != nil {
+		return err
+	}
+	for key, value := range map[string]string{"baseline#key": "base", "value": "final", "tail": "present", "value.out.to.rel": "restoretest/target", "value.out.index.rel.type.kind": ""} {
 		entry, e := rt.Domain.Cache().GetValue("restoretest/" + key)
 		if e != nil {
 			return fmt.Errorf("restored cache key %s: %w", key, e)
@@ -300,11 +304,7 @@ func verify(nc *nats.Conn, js nats.JetStreamContext, url string, legacy bool) er
 		if string(entry) != value {
 			return fmt.Errorf("restored cache key %s differs: %q", key, entry)
 		}
-		kv, e := js.KeyValue(bucket)
-		if e != nil {
-			return e
-		}
-		persisted, e := kv.Get("store.restoretest/" + key)
+		persisted, e := customNatsKv.KVGet(js, kv, "store.restoretest/"+key)
 		if e != nil {
 			return e
 		}
@@ -312,17 +312,11 @@ func verify(nc *nats.Conn, js nats.JetStreamContext, url string, legacy bool) er
 			return fmt.Errorf("restored KV key %s differs", key)
 		}
 	}
-	if cached, e := rt.Domain.Cache().GetValue("restoretest/deleted"); e == nil {
-		kv, ke := js.KeyValue(bucket)
-		if ke != nil {
-			return ke
-		}
-		entry, pe := kv.Get("store.restoretest/deleted")
-		var persisted string
-		if entry != nil {
-			persisted = string(entry.Value())
-		}
-		return fmt.Errorf("deleted value was resurrected: cache=%q KV=%q KV_error=%v", cached, persisted, pe)
+	if cached, e := rt.Domain.Cache().GetValue("restoretest/deleted#key"); e == nil {
+		return fmt.Errorf("deleted key reappeared in cache: %q", cached)
+	}
+	if _, e := customNatsKv.KVGet(js, kv, "store.restoretest/deleted#key"); !errors.Is(e, nats.ErrKeyNotFound) {
+		return fmt.Errorf("expected deleted key to be absent in KV, got %v", e)
 	}
 	response, err := rt.Request(sfp.NatsCoreGlobalRequest, "test.wal.read", "probe", nil, nil, 3*time.Second)
 	if err != nil {
@@ -342,11 +336,7 @@ func verify(nc *nats.Conn, js nats.JetStreamContext, url string, legacy bool) er
 	if err = rt.Domain.WaitForKVCaughtUp(ctx, 10*time.Second); err != nil {
 		return err
 	}
-	kv, err := js.KeyValue(bucket)
-	if err != nil {
-		return err
-	}
-	entry, err := kv.Get("store.restoretest/after-recovery")
+	entry, err := customNatsKv.KVGet(js, kv, "store.restoretest/after-recovery")
 	if err != nil {
 		return err
 	}
