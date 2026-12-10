@@ -555,6 +555,69 @@ func TestWALRecovery_DeleteEvidencePreservesNewerPut(t *testing.T) {
 	require.ErrorIs(t, dm.validateWALReceipt(receipt, meta.Sequence.Stream), ErrWALRecovery)
 }
 
+// Put a new value after the leader has returned the old revision to the client,
+// but before recovery can publish its conditional delete.
+type walAfterFirstRead struct {
+	nats.JetStreamContext
+	afterRead func()
+	reads     int
+}
+
+func (js *walAfterFirstRead) GetLastMsg(stream, subject string, opts ...nats.JSOpt) (*nats.RawStreamMsg, error) {
+	entry, err := js.JetStreamContext.GetLastMsg(stream, subject, opts...)
+	js.reads++
+	if err == nil && js.reads == 1 {
+		js.afterRead()
+	}
+	return entry, err
+}
+
+func TestWALRecovery_RepairHashKeyDelete(t *testing.T) {
+	nc, err := nats.Connect(newHABroker(t))
+	require.NoError(t, err)
+	t.Cleanup(nc.Close)
+	js, err := nc.JetStream()
+	require.NoError(t, err)
+	kv, err := customNatsKv.CreateKeyValue(nc, js, &nats.KeyValueConfig{Bucket: "recovery"})
+	require.NoError(t, err)
+	dm := &Domain{
+		js: js, kv: kv,
+		walKVStream:        customNatsKv.KVStreamName(kv),
+		walKVSubjectPrefix: customNatsKv.KVStoredSubject(kv, ""),
+	}
+
+	t.Run("MatchingRevision", func(t *testing.T) {
+		const key = "synthetic#key"
+		rev, err := customNatsKv.KVPut(js, kv, key, []byte("old"))
+		require.NoError(t, err)
+		check := walDeleteCheck{walAppliedDelete: walAppliedDelete{Key: key, Revision: rev}}
+		require.NoError(t, dm.repairWALDelete(t.Context(), check))
+		last, err := js.GetLastMsg(dm.walKVStream, dm.walKVSubjectPrefix+key)
+		require.NoError(t, err)
+		require.Equal(t, "DEL", last.Header.Get("KV-Operation"))
+	})
+
+	t.Run("ConcurrentPut", func(t *testing.T) {
+		const key = "concurrent#key"
+		rev, err := customNatsKv.KVPut(js, kv, key, []byte("old"))
+		require.NoError(t, err)
+		var newRev uint64
+		reader := &walAfterFirstRead{JetStreamContext: js, afterRead: func() {
+			var err error
+			newRev, err = customNatsKv.KVPut(js, kv, key, []byte("new"))
+			require.NoError(t, err)
+		}}
+		dm.js = reader
+		check := walDeleteCheck{walAppliedDelete: walAppliedDelete{Key: key, Revision: rev}}
+		require.NoError(t, dm.repairWALDelete(t.Context(), check))
+		entry, err := customNatsKv.KVGet(js, kv, key)
+		require.NoError(t, err)
+		require.Equal(t, newRev, entry.Revision())
+		require.Equal(t, "new", string(entry.Value()))
+		require.Equal(t, 2, reader.reads, "recovery must reread the key after the revision conflict")
+	})
+}
+
 func TestWALRecovery_ConsumerUpgradePreservesPendingPosition(t *testing.T) {
 	dm, ctx, _, _ := walTestDomain(t)
 	sub := walTestSubscription(t, dm)

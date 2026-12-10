@@ -573,7 +573,7 @@ func (dm *Domain) repairWALDelete(ctx context.Context, check walDeleteCheck) err
 		if attempt >= 5 {
 			return fmt.Errorf("delete revision changed repeatedly during WAL recovery")
 		}
-		err = dm.kv.Delete(check.Key, nats.LastRevision(entry.Sequence))
+		err = customNatsKv.KVDeleteAtRevision(dm.js, dm.kv, check.Key, entry.Sequence)
 		if errors.Is(err, nats.ErrKeyExists) {
 			continue
 		}

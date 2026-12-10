@@ -262,6 +262,25 @@ func KVDelete(js nats.JetStreamContext, kv nats.KeyValue, key string) error {
 // JetStream context's pending-acks pool (default 4000) is shared with
 // every other PublishAsync caller on the same connection.
 func KVDeleteAsync(js nats.JetStreamContext, kv nats.KeyValue, key string) (nats.PubAckFuture, error) {
+	m, err := kvDeleteMarker(js, kv, key)
+	if err != nil {
+		return nil, err
+	}
+	return js.PublishMsgAsync(m)
+}
+
+// KVDeleteAtRevision publishes a delete marker only if revision is still
+// the last revision of this key.
+func KVDeleteAtRevision(js nats.JetStreamContext, kv nats.KeyValue, key string, revision uint64) error {
+	m, err := kvDeleteMarker(js, kv, key)
+	if err != nil {
+		return err
+	}
+	_, err = js.PublishMsg(m, nats.ExpectLastSequencePerSubject(revision))
+	return err
+}
+
+func kvDeleteMarker(js nats.JetStreamContext, kv nats.KeyValue, key string) (*nats.Msg, error) {
 	if !KeyValid(key) {
 		return nil, nats.ErrInvalidKey
 	}
@@ -273,7 +292,7 @@ func KVDeleteAsync(js nats.JetStreamContext, kv nats.KeyValue, key string) (nats
 
 	m := nats.NewMsg(subject)
 	m.Header.Set(kvop, kvdel)
-	return js.PublishMsgAsync(m)
+	return m, nil
 }
 
 // KVStreamName is the name of the JetStream stream that backs the bucket.
