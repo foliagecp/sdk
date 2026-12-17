@@ -156,7 +156,11 @@ func connectClient(natsURL string, extra ...nats.Option) (*nats.Conn, error) {
 			logger.Logf(logger.WarnLevel, "db client: NATS reconnected (%d reconnects so far)", nc.Stats().Reconnects)
 		}),
 	}
-	return nats.Connect(natsURL, append(opts, extra...)...)
+	nc, err := nats.Connect(natsURL, append(opts, extra...)...)
+	if err != nil {
+		return nil, requestdiag.NATSConnectError(err)
+	}
+	return nc, nil
 }
 
 func getRequestFunc(nc *nats.Conn, NatsRequestTimeoutSec int, HubDomainName string) sfp.SFRequestFunc {

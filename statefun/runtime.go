@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/foliagecp/sdk/internal/requestdiag"
 	"github.com/foliagecp/sdk/statefun/cache"
 	lg "github.com/foliagecp/sdk/statefun/logger"
 	sfPlugins "github.com/foliagecp/sdk/statefun/plugins"
@@ -161,16 +162,16 @@ func NewRuntime(config RuntimeConfig) (*Runtime, error) {
 	maxAttempts := system.GetEnvMustProceed("RETRIES_NATS_CONNECT", 10)
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		r.nc, err = natsOpts.Connect()
-		if err != nil && attempt < maxAttempts {
-			lg.GetLogger().Errorf(context.TODO(), "Can't connect to NATS at attempt %d/%d: %v", attempt, maxAttempts, err)
-			// Linear backoff: increase delay by 1 second on each attempt
-			time.Sleep(time.Duration(1+attempt) * time.Second)
-		} else {
+		if err == nil {
 			break
 		}
-	}
-	if err != nil {
-		return nil, err
+		err = requestdiag.NATSConnectError(err)
+		if attempt == maxAttempts {
+			return nil, err
+		}
+		lg.GetLogger().Errorf(context.TODO(), "Can't connect to NATS at attempt %d/%d: %v", attempt, maxAttempts, err)
+		// Linear backoff: increase delay by 1 second on each attempt
+		time.Sleep(time.Duration(1+attempt) * time.Second)
 	}
 
 	jsOpts := []nats.JSOpt{nats.PublishAsyncMaxPending(runtimePublishAsyncMaxPending)}

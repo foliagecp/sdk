@@ -2,6 +2,7 @@ package db
 
 import (
 	"net"
+	"net/url"
 	"testing"
 	"time"
 
@@ -11,6 +12,32 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/require"
 )
+
+func TestNATSConnectError_Clients(t *testing.T) {
+	check := func(err error) {
+		t.Helper()
+		var parseErr *url.Error
+		require.ErrorAs(t, err, &parseErr)
+		require.NotContains(t, err.Error(), "marker")
+		require.NotContains(t, parseErr.URL, "marker")
+		require.NotContains(t, parseErr.Err.Error(), "marker")
+	}
+
+	_, err := NewDBSyncClient("nats://login-marker:password-marker@127.0.0.1:invalid", 1, "hub")
+	check(err)
+	require.ErrorContains(t, err, "invalid port")
+
+	_, err = NewCMDBSyncClient("nats://token-marker@127.0.0.1:invalid", 1, "hub")
+	check(err)
+
+	// An unescaped fragment delimiter can put the password in the port error itself.
+	_, err = NewGraphSyncClient("nats://login-marker:password-marker#part@127.0.0.1:4222", 1, "hub")
+	check(err)
+
+	_, err = NewQuerySyncClient("nats://127.0.0.1:4222,nats://login-marker:password-marker%zz@127.0.0.1:4222", 1, "hub")
+	check(err)
+	require.NotContains(t, err.Error(), "%zz")
+}
 
 func reconnectTestServer(t *testing.T, port int) *server.Server {
 	t.Helper()

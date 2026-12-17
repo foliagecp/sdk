@@ -5,10 +5,35 @@ package requestdiag
 import (
 	"errors"
 	"fmt"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/nats-io/nats.go"
 )
+
+// NATSConnectError keeps URL failures identifiable via errors.As. Both the
+// original URL and the parser's cause can quote credentials, so rebuild the
+// error from fixed diagnostics before it reaches logs or callers.
+func NATSConnectError(err error) error {
+	parseErr, ok := errors.AsType[*url.Error](err)
+	if !ok {
+		return err
+	}
+
+	reason := "invalid NATS server URL"
+	switch cause := parseErr.Err.(type) {
+	case url.EscapeError:
+		reason += " (invalid URL escape)"
+	case url.InvalidHostError:
+		reason += " (invalid host)"
+	default:
+		if cause != nil && strings.HasPrefix(cause.Error(), "invalid port ") {
+			reason += " (invalid port)"
+		}
+	}
+	return &url.Error{Op: "parse", URL: "[redacted]", Err: errors.New(reason)}
+}
 
 type Address struct {
 	LocalDomain, DefaultDomain, TargetDomain, Function, ObjectID, Transport, DomainSource string
