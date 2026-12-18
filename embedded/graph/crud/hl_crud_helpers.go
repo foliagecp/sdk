@@ -424,18 +424,23 @@ func getTypeHumanReadableNameField(ctx *sfPlugins.StatefunContextProcessor, type
 	return path
 }
 
-// computeObjectName derives the human-readable name of an object for
-// ReadObject. It first honours the name path the object's type declares
-// (see getTypeHumanReadableNameField) and reads it from the object's own
-// body; if the type declares no path, or the object's body has no non-empty
-// string at that path, it falls back to a stable auto-generated name.
+// computeObjectName uses a non-empty string or a number at the body path
+// declared by the object's type. Otherwise ReadObject returns a stable
+// auto-generated name.
 //
 // objectID is the domain-prefixed object id; objectType is the
 // domain-prefixed type id; objectBody may be nil.
 func computeObjectName(ctx *sfPlugins.StatefunContextProcessor, objectID, objectType string, objectBody *easyjson.JSON) string {
 	if path := getTypeHumanReadableNameField(ctx, objectType); path != "" && objectBody != nil {
-		if s, ok := objectBody.GetByPath(path).AsString(); ok && s != "" {
+		value := objectBody.GetByPath(path)
+		if s, ok := value.AsString(); ok && s != "" {
 			return s
+		}
+		if value.IsNumeric() {
+			// Format the original number without rounding integers through float64.
+			if s := value.ToString(); s != "" {
+				return s
+			}
 		}
 	}
 	return autoObjectName(ctx, objectID, objectType)

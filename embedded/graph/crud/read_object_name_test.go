@@ -1,6 +1,7 @@
 package crud_test
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -109,15 +110,44 @@ func (s *ReadObjectNameTestSuite) Test_AutoName_TypeNameTokenization() {
 	s.Equal("router_qwerty_auto", s.readName("qwerty999999"))
 }
 
-// A non-string value at the declared path is not a valid name -> fallback.
-func (s *ReadObjectNameTestSuite) Test_AutoName_WhenDeclaredValueNotString() {
+// The S3 tiers in FOP-6224 share the same first six ID characters.
+// Both read formats must use the tier value and leave its JSON type intact.
+func (s *ReadObjectNameTestSuite) Test_NameFromTierID() {
 	s.bootstrap()
-	s.NoError(s.dbc.CMDB.TypeCreate("srv", typeBodyWithNameField("display_name")))
+	const tier = "scala_hlm_s3-tier"
+	cmdb := s.dbc.CMDB
+	s.Require().NoError(cmdb.TypeCreate(tier, typeBodyWithNameField("tier_id")))
 
-	body := easyjson.NewJSONObjectWithKeyValue("display_name", easyjson.NewJSON(42)) // number, not a string
-	s.NoError(s.dbc.CMDB.ObjectCreate("nnnnnn111111", "srv", body))
+	for i, tc := range []struct {
+		value any
+		name  string
+	}{
+		{0, "0"}, {1, "1"}, {3, "3"}, {42, "42"},
+		{-10, "-10"}, {12.5, "12.5"}, {1234567, "1234567"},
+		{"1", "1"}, {"001", "001"},
+	} {
+		id := fmt.Sprintf("spectrum-s3_realm-%d", i)
+		body := easyjson.NewJSONObjectWithKeyValue("tier_id", easyjson.NewJSON(tc.value))
+		wantBody := body.ToString()
+		s.Require().NoError(cmdb.ObjectCreate(id, tier, body))
+		for version, read := range []func(string) (easyjson.JSON, error){cmdb.ObjectRead, cmdb.ObjectReadV2} {
+			data, err := read(id)
+			s.Require().NoError(err)
+			s.Equal(tc.name, data.GetByPath("name").Value, "v%d body=%s", version+1, wantBody)
+			s.JSONEq(wantBody, data.GetByPath("body").ToString())
+		}
+	}
+}
 
-	s.Equal("srv_nnnnnn_auto", s.readName("nnnnnn111111"))
+func (s *ReadObjectNameTestSuite) Test_AutoName_WhenDeclaredValueIsEmptyOrUnsupported() {
+	s.bootstrap()
+	s.Require().NoError(s.dbc.CMDB.TypeCreate("srv", typeBodyWithNameField("display_name")))
+	for i, value := range []any{nil, "", false, true, []any{1}, map[string]any{"id": 1}} {
+		id := fmt.Sprintf("nnnnnn%d", i)
+		body := easyjson.NewJSONObjectWithKeyValue("display_name", easyjson.NewJSON(value))
+		s.Require().NoError(s.dbc.CMDB.ObjectCreate(id, "srv", body))
+		s.Equal("srv_nnnnnn_auto", s.readName(id), "display_name=%v", value)
+	}
 }
 
 // Updating the type's declared field must be observed on the next read
@@ -127,10 +157,18 @@ func (s *ReadObjectNameTestSuite) Test_CacheInvalidatedOnTypeUpdate() {
 	// Start with no name field -> object reads as auto-generated.
 	s.NoError(s.dbc.CMDB.TypeCreate("srv"))
 	body := easyjson.NewJSONObjectWithKeyValue("display_name", easyjson.NewJSON("Named-After-Update"))
+	body.SetByPath("meta.index", easyjson.NewJSON(0))
 	s.NoError(s.dbc.CMDB.ObjectCreate("ssssss222222", "srv", body))
 	s.Equal("srv_ssssss_auto", s.readName("ssssss222222"))
 
 	// Declare the name field on the type; the next read must pick it up.
 	s.NoError(s.dbc.CMDB.TypeUpdate("srv", typeBodyWithNameField("display_name"), false))
 	s.Equal("Named-After-Update", s.readName("ssssss222222"))
+
+	// Switching to a nested numeric field must work without rewriting the object.
+	s.Require().NoError(s.dbc.CMDB.TypeUpdate("srv", typeBodyWithNameField("meta.index"), false))
+	s.Equal("0", s.readName("ssssss222222"))
+	data, err := s.dbc.CMDB.ObjectReadV2("ssssss222222")
+	s.Require().NoError(err)
+	s.Equal("0", data.GetByPath("name").Value)
 }
