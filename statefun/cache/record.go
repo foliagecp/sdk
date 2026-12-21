@@ -448,8 +448,6 @@ func (r *vertexRecord) valid() bool {
 
 func (r *vertexRecord) flags() uint8 { return r.headStr()[1] }
 
-// bodyBytes returns the vertex body. A tombstoned body reads as absent — the
-// guard time stays for writers only.
 // hasBody says whether a live body is there, reading only the head flags.
 //
 // bodyBytes would answer the same question, but it decompresses the body to do
@@ -457,22 +455,24 @@ func (r *vertexRecord) flags() uint8 { return r.headStr()[1] }
 // and ruinous for a pass that asks about every record every second: it undid
 // the compression of the pass before it, and the graph grew by ten megabytes.
 func (r *vertexRecord) hasBody() bool {
-	if !r.valid() || r.flags()&flagBodyTombstoned != 0 {
-		return false
-	}
-	return len(r.headStr()) > recordHeadLen
+	return hasLiveBody(r.headStr())
+}
+
+func hasLiveBody(h string) bool {
+	return len(h) > recordHeadLen && h[0] == recordVersion && h[1]&flagBodyTombstoned == 0
 }
 
 func (r *vertexRecord) bodyBytes() (string, int64, bool) {
-	if !r.valid() || r.flags()&flagBodyTombstoned != 0 {
-		return "", -1, false
-	}
-	h := r.headStr()
-	if len(h) == recordHeadLen {
+	return r.bodyBytesAt(r.headStr())
+}
+
+// Read the flags, timestamp and payload from the same immutable head.
+func (r *vertexRecord) bodyBytesAt(h string) (string, int64, bool) {
+	if !hasLiveBody(h) {
 		return "", -1, false
 	}
 	body := h[recordHeadLen:]
-	if r.flags()&flagBodyCompressed != 0 {
+	if h[1]&flagBodyCompressed != 0 {
 		raw, ok := recordCodec.decompress(body)
 		if !ok {
 			return "", -1, false
@@ -480,9 +480,9 @@ func (r *vertexRecord) bodyBytes() (string, int64, bool) {
 		// Publish the decompressed head back, so a body under repeated reads
 		// stops paying for its own compression — same bargain as a bucket.
 		if r.headMu.TryLock() {
-			if cur := r.head.Load(); cur != nil && *cur == h {
+			if r.headStr() == h {
 				nh := makeHeadFlags([]byte(raw), int64(le64(h, 4)),
-					false, r.flags()&flagBodyJSON != 0, false)
+					false, h[1]&flagBodyJSON != 0, false)
 				r.head.Store(&nh)
 				r.askAttention() // for the pass to compress it again
 			}
@@ -510,7 +510,11 @@ func (r *vertexRecord) bodyTree() (easyjson.JSON, bool) {
 		r.parsedBodyUsed.Store(true)
 		return p.Clone(), true
 	}
-	body, _, ok := r.bodyBytes()
+	return r.parseBody(r.headStr())
+}
+
+func (r *vertexRecord) parseBody(h string) (easyjson.JSON, bool) {
+	body, _, ok := r.bodyBytesAt(h)
 	if !ok {
 		return easyjson.NewJSONNull(), false
 	}
@@ -523,7 +527,18 @@ func (r *vertexRecord) bodyTree() (easyjson.JSON, bool) {
 		// costs less than a kept one, having no copy to make.
 		return j, true
 	}
+	// A writer may have invalidated the parse while we decoded h. This
+	// reader can use its snapshot, but a later merge must see the new body.
+	// Compare and publish under the same lock as putBody and deleteBody.
+	if !r.headMu.TryLock() {
+		return j, true
+	}
+	if r.headStr() != h {
+		r.headMu.Unlock()
+		return j, true
+	}
 	r.parsedBody.Store(&j)
+	r.headMu.Unlock()
 	r.parsedBodyUsed.Store(true)
 	r.askAttention() // the pass is what ages it
 	return j.Clone(), true

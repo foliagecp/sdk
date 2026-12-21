@@ -145,12 +145,18 @@ func (s *ImportBuiltInSchemaTestSuite) Test_ImportMergesSkeletonBodies_KeepsLoca
 	p := easyjson.NewJSONObjectWithKeyValue("replace", easyjson.NewJSON(false))
 	p.SetByPath("body."+crud.ProtectedBodyFieldsBodyPath, easyjson.NewJSON([]string{"usr"}))
 	p.SetByPath("body.local_setting", easyjson.NewJSON("keep me"))
-	_, err := s.Request(sfPlugins.AutoRequestSelect, "functions.graph.api.vertex.update", crud.BUILT_IN_ROOT, &p, nil)
+	res, err := s.Request(sfPlugins.AutoRequestSelect, "functions.graph.api.vertex.update", crud.BUILT_IN_ROOT, &p, nil)
 	s.Require().NoError(err)
+	s.Require().Equal("ok", res.GetByPath("status").AsStringDefault(""), "root setup failed: %s", res.GetByPath("details").AsStringDefault(""))
 
 	s.importDump(dumpWithSkeletonBodies)
 
 	root := s.bodyOf(crud.BUILT_IN_ROOT)
+	// A stale parsed body can hide a correct merge or feed stale data into it.
+	// Check the first API response against the stored bytes as well as the fields.
+	if equal, known := s.Runtime().Domain.Cache().StoredValueEquals(s.SetThisDomainPreffix(crud.BUILT_IN_ROOT), root.ToBytes()); known {
+		s.True(equal, "VertexRead returned a different root body than the stored record")
+	}
 	list, _ := root.GetByPath(crud.ProtectedBodyFieldsBodyPath).AsArrayString()
 	s.Equal([]string{"usr"}, list, "the protected-field policy must survive an import")
 	s.Equal("keep me", root.GetByPath("local_setting").AsStringDefault(""),

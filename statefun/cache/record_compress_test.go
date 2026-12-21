@@ -378,6 +378,45 @@ func Test_ParsedBody_InvalidatedByWrite(t *testing.T) {
 	require.Error(t, err, "the body must not read after a delete")
 }
 
+// A startup read of root can finish parsing the empty body after a write.
+// Pause it at the head load so this ordering needs no timing assumptions.
+func Test_ParsedBody_LateReaderCannotUndoWrite(t *testing.T) {
+	const settings = `{"protected_body_fields":["usr"],"local_setting":"keep me"}`
+	for _, tc := range []struct {
+		name string
+		time int64
+		body string
+	}{
+		{"update", 2, settings},
+		{"same timestamp", 1, settings},
+		{"delete", 2, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := new(vertexRecord)
+			require.True(t, r.putBody([]byte("{}"), 1, true))
+			_, ok := r.bodyTree() // the next read will try to keep its parse
+			require.True(t, ok)
+			old := r.headStr()
+
+			if tc.body == "" {
+				require.True(t, r.deleteBody(tc.time))
+			} else {
+				require.True(t, r.putBody([]byte(tc.body), tc.time, true))
+			}
+			// Finish the overlapping read. Only that reader may see the old head.
+			_, ok = r.parseBody(old)
+			require.True(t, ok)
+			got, exists := r.bodyTree()
+			if tc.body == "" {
+				require.False(t, exists, "a late parse resurrected a deleted body")
+			} else {
+				require.True(t, exists)
+				require.JSONEq(t, tc.body, got.ToString(), "a merge would start from a stale body")
+			}
+		})
+	}
+}
+
 // Test_FullScan_DoesNotGrowTheCache — what a reader who comes and reads the
 // whole graph does to memory.
 //
