@@ -55,14 +55,9 @@ func (s *DeleteLinkLockOrderTestSuite) start() {
 	s.T().Cleanup(func() { crud.SetGraphKeyLockTimeoutForTest(previous) })
 
 	crud.RegisterAllFunctionTypes(s.Runtime())
-	s.Require().NoError(s.StartRuntime())
-	deadline := time.Now().Add(30 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := s.CacheValue(crud.BUILT_IN_TYPES); err == nil {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	// The key snapshots include objects, whose link to nav is registered
+	// after types appears. Finish the schema before creating the fixtures.
+	s.Require().NoError(startAndWaitForSchema(&s.StatefunTestSuite))
 	dbc, err := db.NewDBSyncClientFromRequestFunction(s.Runtime().Request)
 	s.Require().NoError(err)
 	s.cmdb = dbc.CMDB
@@ -252,6 +247,7 @@ func (s *DeleteLinkLockOrderTestSuite) Test_ObjectDeleteOlderThanIncomingLinkUpd
 		return all
 	}
 	before := keys()
+	s.Require().Contains(before, objectsNavLinkKey(&s.StatefunTestSuite), "the initial snapshot must include the objects-to-nav link")
 
 	payload := easyjson.NewJSONObjectWithKeyValue("op_time", easyjson.NewJSON(deleteTime))
 	res, err := s.Request(sfPlugins.AutoRequestSelect, "functions.cmdb.api.object.delete", b, &payload, nil)

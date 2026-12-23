@@ -40,16 +40,16 @@ func TestLinkResolveTestSuite(t *testing.T) { suite.Run(t, new(LinkResolveTestSu
 
 func (s *LinkResolveTestSuite) boot() {
 	crud.RegisterAllFunctionTypes(s.Runtime())
-	s.Require().NoError(s.startAndWaitForSchema())
+	s.Require().NoError(startAndWaitForSchema(&s.StatefunTestSuite))
 	dbc, err := db.NewDBSyncClientFromRequestFunction(s.Runtime().Request)
 	s.Require().NoError(err)
 	s.cmdb = dbc.CMDB
 }
 
-// A built-in vertex appears before the schema's remaining force-create calls.
-// Wait for the whole hook, otherwise their recovery scans contaminate the
-// process-wide counters used to assert constant-cost link operations.
-func (s *LinkResolveTestSuite) startAndWaitForSchema() error {
+// Call after crud.RegisterAllFunctionTypes. Synchronous after-start hooks run
+// in order, so this runtime has finished its schema writes before a test
+// snapshots graph keys or starts counting link scans.
+func startAndWaitForSchema(s *test.StatefunTestSuite) error {
 	ready := make(chan struct{})
 	s.Runtime().RegisterOnAfterStartFunction(func(context.Context, *statefun.Runtime) error {
 		close(ready)
@@ -61,9 +61,14 @@ func (s *LinkResolveTestSuite) startAndWaitForSchema() error {
 	select {
 	case <-ready:
 		return nil
-	case <-time.After(20 * time.Second):
-		return fmt.Errorf("built-in schema did not finish within 20s")
+	case <-time.After(time.Minute):
+		return fmt.Errorf("built-in schema did not finish within one minute")
 	}
+}
+
+func objectsNavLinkKey(s *test.StatefunTestSuite) string {
+	return fmt.Sprintf(crud.OutLinkTargetKeyPrefPattern+crud.KeySuff1Pattern,
+		s.SetThisDomainPreffix(crud.BUILT_IN_OBJECTS), crud.BUILT_IN_OBJECT_NAV)
 }
 
 // Hold the final built-in object registration after the roots already exist.
@@ -88,13 +93,16 @@ func (s *LinkResolveTestSuite) Test_StartupWaitsForCompleteSchema() {
 	}, *statefun.NewFunctionTypeConfig().SetAllowedRequestProviders(sfPlugins.AutoRequestSelect))
 
 	started := make(chan error, 1)
-	go func() { started <- s.startAndWaitForSchema() }()
+	go func() { started <- startAndWaitForSchema(&s.StatefunTestSuite) }()
 	select {
 	case <-entered:
 	case <-time.After(10 * time.Second):
 		s.T().Fatal("schema did not reach the delayed registration")
 	}
-	s.True(s.Runtime().Domain.Cache().ExistsJson(s.SetThisDomainPreffix(crud.BUILT_IN_TYPES)), "a root vertex alone is not a completion signal")
+	c := s.Runtime().Domain.Cache()
+	navLink := objectsNavLinkKey(&s.StatefunTestSuite)
+	s.True(c.ExistsJson(s.SetThisDomainPreffix(crud.BUILT_IN_TYPES)), "a root vertex alone is not a completion signal")
+	s.False(c.Exists(navLink), "the objects-to-nav link is still blocked")
 	select {
 	case err := <-started:
 		s.T().Fatalf("bootstrap returned before schema completion: %v", err)
@@ -107,7 +115,8 @@ func (s *LinkResolveTestSuite) Test_StartupWaitsForCompleteSchema() {
 	case <-time.After(10 * time.Second):
 		s.T().Fatal("bootstrap did not observe schema completion")
 	}
-	s.True(s.Runtime().Domain.Cache().ExistsJson(s.SetThisDomainPreffix(crud.BUILT_IN_OBJECT_NAV)))
+	s.True(c.ExistsJson(s.SetThisDomainPreffix(crud.BUILT_IN_OBJECT_NAV)))
+	s.True(c.Exists(navLink), "startup must wait for the objects-to-nav link")
 }
 
 // hub builds one from-vertex with `fanout` outgoing links, so a search over its
