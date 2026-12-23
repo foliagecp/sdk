@@ -10,27 +10,37 @@ import (
 	"testing"
 	"time"
 
-	"github.com/foliagecp/sdk/statefun/cache"
-
+	"github.com/foliagecp/sdk/internal/natstest"
 	"github.com/foliagecp/sdk/statefun"
+	"github.com/foliagecp/sdk/statefun/cache"
 	"github.com/foliagecp/sdk/statefun/logger"
 	"github.com/foliagecp/sdk/tests/integration/e2e/test/nats"
 )
 
 func TestKeyMutexLockUnlock(t *testing.T) {
-	ctx0, _ := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGKILL)
-	ctx, cancel := context.WithTimeout(ctx0, 30*time.Second)
-	defer cancel()
+	ctx0, stop := signal.NotifyContext(t.Context(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	setup, cancelSetup := context.WithTimeout(ctx0, 30*time.Second)
+	defer cancelSetup()
 
 	// Set up NATS cluster
-	ct, err := nats.CreateCluster(ctx, "cluster", 3, 0)
+	ct, err := nats.CreateCluster(setup, "cluster", 3, 0)
 	if err != nil {
 		t.Fatalf("Error creating NATS cluster: %v", err)
 	}
-	ct.Start(ctx)
+	ct.Start(setup)
 
-	// Create runtime configuration
-	conn := strings.Join(ct.GetClusterConnection(ctx), ",")
+	// Complete a handshake through the mapped ports before starting the runtime.
+	conn := strings.Join(ct.GetClusterConnection(setup), ",")
+	probe, err := natstest.Connect(ctx0, conn)
+	if err != nil {
+		t.Fatalf("Cannot connect to NATS cluster: %v", err)
+	}
+	probe.Close()
+
+	// A slow Docker startup must not consume the mutex exercise window.
+	ctx, cancel := context.WithTimeout(ctx0, 30*time.Second)
+	defer cancel()
 	conf := statefun.NewRuntimeConfigSimple(conn, "basic")
 	runtime, err := statefun.NewRuntime(*conf)
 	if err != nil {

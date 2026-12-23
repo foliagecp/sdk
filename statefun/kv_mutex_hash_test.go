@@ -7,6 +7,7 @@ import (
 	"time"
 
 	customNatsKv "github.com/foliagecp/sdk/embedded/nats/kv"
+	"github.com/foliagecp/sdk/statefun/internal/testbroker"
 	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/require"
 )
@@ -24,9 +25,7 @@ func (p mutexWatchProbe) SubscribeSync(subject string, opts ...nats.SubOpt) (*na
 }
 
 func TestKeyMutexHashKey(t *testing.T) {
-	nc, err := nats.Connect(newHABroker(t))
-	require.NoError(t, err)
-	t.Cleanup(nc.Close)
+	_, nc := testbroker.Start(t)
 	js, err := nc.JetStream()
 	require.NoError(t, err)
 	kv, err := customNatsKv.CreateKeyValue(nc, js, &nats.KeyValueConfig{Bucket: "mutex"})

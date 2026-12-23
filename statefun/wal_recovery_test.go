@@ -12,6 +12,7 @@ import (
 
 	customNatsKv "github.com/foliagecp/sdk/embedded/nats/kv"
 	"github.com/foliagecp/sdk/statefun/cache"
+	"github.com/foliagecp/sdk/statefun/internal/testbroker"
 	"github.com/foliagecp/sdk/statefun/system"
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
@@ -573,9 +574,7 @@ func (js *walAfterFirstRead) GetLastMsg(stream, subject string, opts ...nats.JSO
 }
 
 func TestWALRecovery_RepairHashKeyDelete(t *testing.T) {
-	nc, err := nats.Connect(newHABroker(t))
-	require.NoError(t, err)
-	t.Cleanup(nc.Close)
+	_, nc := testbroker.Start(t)
 	js, err := nc.JetStream()
 	require.NoError(t, err)
 	kv, err := customNatsKv.CreateKeyValue(nc, js, &nats.KeyValueConfig{Bucket: "recovery"})

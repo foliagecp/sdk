@@ -19,6 +19,7 @@ import (
 
 	"github.com/foliagecp/easyjson"
 	customNatsKv "github.com/foliagecp/sdk/embedded/nats/kv"
+	"github.com/foliagecp/sdk/internal/natstest"
 	"github.com/foliagecp/sdk/statefun"
 	"github.com/foliagecp/sdk/statefun/cache"
 	sfp "github.com/foliagecp/sdk/statefun/plugins"
@@ -51,7 +52,7 @@ func run() error {
 		return fmt.Errorf("fixture phase needs its private NATS URL")
 	}
 	url := os.Args[2]
-	nc, err := nats.Connect(url, nats.Timeout(5*time.Second))
+	nc, err := natstest.Connect(context.Background(), url, nats.Timeout(5*time.Second))
 	if err != nil {
 		return err
 	}
@@ -380,7 +381,8 @@ func command(timeout time.Duration, name string, args ...string) (string, error)
 }
 func docker(args ...string) (string, error) { return command(60*time.Second, "docker", args...) }
 func child(args ...string) error {
-	out, err := command(45*time.Second, os.Args[0], args...)
+	// Allow for the initial handshake without shortening the recovery checks.
+	out, err := command(natstest.ConnectTimeout+45*time.Second, os.Args[0], args...)
 	fmt.Println(out)
 	return err
 }
@@ -427,19 +429,15 @@ func start(name string) (string, error) {
 		return "", err
 	}
 	url := "nats://" + address
-	deadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(deadline) {
-		nc, err := nats.Connect(url, nats.Timeout(200*time.Millisecond), nats.NoReconnect())
-		if err == nil {
-			nc.Close()
-			return url, nil
-		}
-		time.Sleep(50 * time.Millisecond)
+	nc, err := natstest.Connect(context.Background(), url, nats.NoReconnect())
+	if err != nil {
+		return "", err
 	}
-	return "", fmt.Errorf("test NATS did not listen")
+	nc.Close()
+	return url, nil
 }
 func ghost(url string) (bool, error) {
-	nc, err := nats.Connect(url)
+	nc, err := natstest.Connect(context.Background(), url)
 	if err != nil {
 		return false, err
 	}

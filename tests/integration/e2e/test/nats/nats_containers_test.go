@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/foliagecp/sdk/internal/natstest"
 	"github.com/nats-io/nats.go"
 )
 
@@ -35,8 +36,7 @@ func TestNATSClusterCommunication(t *testing.T) {
 	}
 	ct.Start(ctx)
 
-	// CreateCluster a connection to the NATS cluster
-	nc, err := nats.Connect(strings.Join(ct.GetClusterConnection(ctx), ","))
+	nc, err := natstest.Connect(ctx, strings.Join(ct.GetClusterConnection(ctx), ","))
 	if err != nil {
 		t.Fatalf("Failed to connect to NATS: %s", err)
 	}
