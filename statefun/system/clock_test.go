@@ -3,37 +3,57 @@ package system
 import (
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
-// A step back of the wall clock does not take the time back: every call
-// returns more than the one before, and the time follows the wall clock again
-// once the clock catches up.
-func Test_GetCurrentTimeNs_StepBack(t *testing.T) {
+// The virtual clock starts at a fixed date, possibly before a previous test's
+// last timestamp. These tests run serially and restore the process clock state.
+func withVirtualClock(t *testing.T, test func(*testing.T)) {
+	t.Helper()
+	last := lastTimeNs.Swap(0)
+	shift := wallClockShiftNs.Swap(0)
+	behind := clockBehind.Swap(false)
+	warnings := clockStepBackWarnings.Load()
+	defer func() {
+		lastTimeNs.Store(last)
+		clockBehind.Store(behind)
+		clockStepBackWarnings.Store(warnings)
+		if left := wallClockShiftNs.Swap(shift); left != 0 {
+			t.Errorf("test left a wall clock shift of %s", time.Duration(left))
+		}
+	}()
+	synctest.Test(t, test)
+}
+
+// Virtual time stands still throughout the loop, even if the host pauses.
+func checkClockStep(t *testing.T, back time.Duration, calls int, wantWarnings int64) {
+	t.Helper()
 	before := GetCurrentTimeNs()
-	undo := ShiftWallClockForTest(-2 * time.Millisecond)
+	warnings := clockStepBackWarnings.Load()
+	undo := ShiftWallClockForTest(-back)
 	defer undo()
 
-	prev := before
-	for i := 0; i < 1000; i++ {
-		v := GetCurrentTimeNs()
-		if v <= prev {
-			t.Fatalf("call %d after a step back of 2ms returned %d, not more than the previous %d", i, v, prev)
+	for i := 1; i <= calls; i++ {
+		if got, want := GetCurrentTimeNs(), before+int64(i); got != want {
+			t.Fatalf("call %d after a %s step back returned %d, want %d", i, back, got, want)
 		}
-		prev = v
 	}
-	if ahead := prev - before; ahead > int64(time.Millisecond) {
-		t.Fatalf("1000 calls moved the time %s past the last value before the step back; each must add one nanosecond", time.Duration(ahead))
+	if got := clockStepBackWarnings.Load() - warnings; got != wantWarnings {
+		t.Fatalf("a %s step back produced %d warnings, want %d", back, got, wantWarnings)
 	}
 
-	undo()
-	undo = func() {}
-	wallBefore := time.Now().UnixNano()
-	v := GetCurrentTimeNs()
-	wallAfter := time.Now().UnixNano()
-	if v < wallBefore || v > wallAfter {
-		t.Fatalf("once the clock caught up the time must be the wall clock: got %d, the wall clock read %d..%d", v, wallBefore, wallAfter)
+	// Advance the virtual wall clock to 1 ms past its pre-step value.
+	time.Sleep(back + time.Millisecond)
+	if got, want := GetCurrentTimeNs(), time.Now().Add(-back).UnixNano(); got != want {
+		t.Fatalf("after the clock caught up, got %d, want wall time %d", got, want)
 	}
+}
+
+func Test_GetCurrentTimeNs_StepBack(t *testing.T) {
+	withVirtualClock(t, func(t *testing.T) {
+		checkClockStep(t, 2*time.Millisecond, 1000, 0)
+	})
 }
 
 // Calls from many goroutines never return the same value, and each goroutine
@@ -68,38 +88,11 @@ func Test_GetCurrentTimeNs_DistinctAcrossGoroutines(t *testing.T) {
 	}
 }
 
-// A step back of more than a second is logged once, not on every call while
-// the clock is behind, and again for the next such step.
+// A large step is logged once, and again after the clock catches up.
 func Test_GetCurrentTimeNs_LargeStepBackIsLoggedOnce(t *testing.T) {
-	_ = GetCurrentTimeNs()
-	start := clockStepBackWarnings.Load()
-
-	undo := ShiftWallClockForTest(-2 * time.Second)
-	for i := 0; i < 100; i++ {
-		_ = GetCurrentTimeNs()
-	}
-	if n := clockStepBackWarnings.Load() - start; n != 1 {
-		undo()
-		t.Fatalf("a step back of 2s was logged %d times, want once", n)
-	}
-	undo()
-	_ = GetCurrentTimeNs() // caught up
-
-	undo = ShiftWallClockForTest(-2 * time.Second)
-	defer undo()
-	_ = GetCurrentTimeNs()
-	if n := clockStepBackWarnings.Load() - start; n != 2 {
-		t.Fatalf("a second step back of 2s after the clock caught up: %d warnings in all, want 2", n)
-	}
-
-	small := clockStepBackWarnings.Load()
-	undo()
-	undo = func() {}
-	_ = GetCurrentTimeNs()
-	back := ShiftWallClockForTest(-2 * time.Millisecond)
-	defer back()
-	_ = GetCurrentTimeNs()
-	if n := clockStepBackWarnings.Load() - small; n != 0 {
-		t.Fatalf("a step back of 2ms was logged %d times; only steps of more than a second are", n)
-	}
+	withVirtualClock(t, func(t *testing.T) {
+		checkClockStep(t, 2*time.Second, 100, 1)
+		checkClockStep(t, 2*time.Second, 100, 1)
+		checkClockStep(t, 2*time.Millisecond, 1, 0)
+	})
 }
