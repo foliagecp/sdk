@@ -12,7 +12,7 @@ import (
 
 func main() {
 	helpFlag := flag.Bool("h", false, "Show help message")
-	logLevelFlag := flag.Int("ll", int(lg.InfoLevel), "Log level [0;6]: panic, fatal, error, warn, info, debug, trace")
+	logLevelFlag := flag.Int("ll", lg.DefaultCLILevel, lg.CLILevelHelp)
 	logReportCallerFlag := flag.Bool("lrp", false, "Log report caller")
 
 	flag.Parse()
@@ -24,12 +24,13 @@ func main() {
 		return
 	}
 
-	if *logLevelFlag < -2 || *logLevelFlag > 6 {
-		fmt.Println("Please select logging level from [0;6]")
-		return
+	level, err := lg.LevelFromCLI(*logLevelFlag)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
 	}
 
-	lg.SetDefaultOptions(os.Stdout, lg.LogLevel((4-*logLevelFlag)*4), *logReportCallerFlag)
+	lg.SetDefaultOptions(os.Stdout, level, *logReportCallerFlag)
 
 	Start()
 }

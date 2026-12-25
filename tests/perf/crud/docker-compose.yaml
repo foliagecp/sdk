@@ -20,8 +20,8 @@ services:
     build:
       context: ../../..
       dockerfile: samples/simple/Dockerfile
-    # -ll 4 (warn) keeps log spam out of the way during measurement.
-    command: /usr/bin/foliage -ll 4
+    # -ll 3 (warn) keeps log spam out of the way during measurement.
+    command: /usr/bin/foliage -ll 3
     env_file: ./.env
     environment:
       - CACHE_MODE=${CACHE_MODE:-}
