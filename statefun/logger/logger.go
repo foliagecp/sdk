@@ -8,6 +8,7 @@ import (
 	"os"
 	"runtime"
 	"sync"
+	"time"
 )
 
 // TODO: Test for quotes in docker logs
@@ -16,10 +17,6 @@ import (
 type LogLevel = slog.Level
 
 const (
-	// skipStackFrames number of goroutine's stack frames to ascend.
-	// We are never calling func log() directly, so 2
-	skipStackFrames = 2
-
 	// Not all Logging levels exist in slog, so we repeat some existing ones and add our own.
 	// These are: DebugLevel, InfoLevel, WarnLevel, ErrorLevel.
 
@@ -32,20 +29,7 @@ const (
 	PanicLevel = LogLevel(16)
 )
 
-var (
-	defaultOptions = Options{
-		Output:       os.Stdout,
-		Level:        InfoLevel,
-		ReportCaller: true,
-	}
-	optionsMu sync.Mutex
-
-	defaultOutput = os.Stdout
-
-	globalLogger *Logger
-	globalMu     sync.RWMutex
-	initialized  bool
-)
+var globalLogger = NewLogger(Options{Level: InfoLevel, ReportCaller: true})
 
 // Logger wraps slog.Logger with additional functionality
 type Logger struct {
@@ -73,58 +57,31 @@ func SetDefaultOptions(
 	level LogLevel,
 	reportCaller bool,
 ) {
-	optionsMu.Lock()
-	defaultOptions = Options{
-		Output:       output,
-		Level:        level,
-		ReportCaller: reportCaller,
-	}
-	optionsMu.Unlock()
+	GetLogger().SetOptions(output, level, reportCaller, false)
 }
 
-// SetDefaultOptions sets global logger's full options
-//
-// Deprecated.
-func SetDefaultOptionsFull(
-	options Options,
-) {
-	optionsMu.Lock()
-	defaultOptions = options
-	optionsMu.Unlock()
+// SetDefaultOptionsFull replaces all global logger options, including initial fields.
+func SetDefaultOptionsFull(options Options) {
+	globalLogger.configure(options, true)
 }
 
-// GetLogger returns the global logger instance
-func GetLogger() *Logger {
-	globalMu.RLock()
-	if initialized {
-		defer globalMu.RUnlock()
-		return globalLogger
-	}
-	globalMu.RUnlock()
+// GetLogger returns the global logger instance.
+func GetLogger() *Logger { return globalLogger }
 
-	globalMu.Lock()
-	defer globalMu.Unlock()
-
-	if !initialized {
-		globalLogger = NewLogger(defaultOptions)
-		initialized = true
-	}
-
-	return globalLogger
-}
-
-// NewLogger creates a new Logger instance
+// NewLogger creates an independent logger.
 func NewLogger(opts Options) *Logger {
+	l := &Logger{levelVar: &slog.LevelVar{}}
+	l.configure(opts, true)
+	return l
+}
+
+func (l *Logger) configure(opts Options, replaceFields bool) {
 	if opts.Output == nil {
-		opts.Output = defaultOutput
+		opts.Output = os.Stdout
 	}
-
-	levelVar := &slog.LevelVar{}
-	levelVar.Set(opts.Level)
-
 	handlerOpts := &slog.HandlerOptions{
 		AddSource: opts.ReportCaller,
-		Level:     levelVar,
+		Level:     l.levelVar,
 		ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
 			if a.Key == slog.LevelKey {
 				if level, ok := a.Value.Any().(slog.Level); ok {
@@ -142,47 +99,19 @@ func NewLogger(opts Options) *Logger {
 		handler = slog.NewTextHandler(opts.Output, handlerOpts)
 	}
 
-	return &Logger{
-		slogger:      slog.New(handler),
-		levelVar:     levelVar,
-		reportCaller: opts.ReportCaller,
-		fields:       opts.InitialFields,
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.levelVar.Set(opts.Level)
+	l.reportCaller = opts.ReportCaller
+	l.slogger = slog.New(handler)
+	if replaceFields {
+		l.fields = opts.InitialFields
 	}
 }
 
-// SetOptions sets new options for Logger
-func (l *Logger) SetOptions(
-	output io.Writer,
-	level LogLevel,
-	reportCaller bool,
-	jsonFormat bool,
-) {
-	l.levelVar.Set(level) // LevelVar is internally thread-safe (atomic)
-
-	handlerOpts := &slog.HandlerOptions{
-		AddSource: reportCaller,
-		Level:     l.levelVar,
-		ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
-			if a.Key == slog.LevelKey {
-				if level, ok := a.Value.Any().(slog.Level); ok {
-					return slog.String(a.Key, levelToString(level))
-				}
-			}
-			return a
-		},
-	}
-
-	var handler slog.Handler
-	if jsonFormat {
-		handler = slog.NewJSONHandler(output, handlerOpts)
-	} else {
-		handler = slog.NewTextHandler(output, handlerOpts)
-	}
-
-	l.mu.Lock()
-	l.reportCaller = reportCaller
-	l.slogger = slog.New(handler)
-	l.mu.Unlock()
+// SetOptions updates the logger while retaining its fields.
+func (l *Logger) SetOptions(output io.Writer, level LogLevel, reportCaller, jsonFormat bool) {
+	l.configure(Options{Output: output, Level: level, ReportCaller: reportCaller, JSONFormat: jsonFormat}, false)
 }
 
 func (l *Logger) SetLevel(level LogLevel) {
@@ -213,42 +142,51 @@ func (l *Logger) With(fields map[string]interface{}) *Logger {
 	return newLogger
 }
 
-func (l *Logger) logf(ctx context.Context, level LogLevel, msg string, args ...interface{}) {
-	l.log(ctx, level, fmt.Sprintf(msg, args...))
-}
-
-// log logs a message at the specified level
-func (l *Logger) log(ctx context.Context, level LogLevel, msg string, args ...interface{}) {
-	if level < l.levelVar.Level() {
+// Keep formatting separate so go vet recognizes printf wrappers without
+// treating structured logging methods as format strings.
+func (l *Logger) logf(ctx context.Context, level LogLevel, format string, args ...interface{}) {
+	if level < l.levelVar.Level() && level != FatalLevel && level != PanicLevel {
 		return
 	}
+	l.log(ctx, level, 4, fmt.Sprintf(format, args...))
+}
 
-	// Snapshot all logger state under a single RLock, release before I/O.
+// callerSkip skips runtime.Callers, log and the public method, plus logf when formatted.
+func (l *Logger) log(ctx context.Context, level LogLevel, callerSkip int, msg string, args ...interface{}) {
+	// Snapshot configuration before formatting or writing user-provided values.
 	l.mu.RLock()
-	slogger := l.slogger
-	reportCaller := l.reportCaller
-	attrs := make([]slog.Attr, 0, len(l.fields)+len(args)/2+1) // +1 for potential caller
-	for k, v := range l.fields {
-		attrs = append(attrs, slog.Any(k, v))
-	}
+	enabled := level >= l.levelVar.Level()
+	slogger, reportCaller, fields := l.slogger, l.reportCaller, l.fields
 	l.mu.RUnlock()
-
-	// Add args to attrs
-	for i := 0; i < len(args); i += 2 {
-		if i+1 < len(args) {
-			attrs = append(attrs, slog.Any(fmt.Sprint(args[i]), args[i+1]))
+	if enabled {
+		attrs := make([]slog.Attr, 0, len(fields)+len(args)/2+1)
+		for k, v := range fields {
+			attrs = append(attrs, slog.Any(k, v))
 		}
+
+		// Add args to attrs
+		for i := 0; i < len(args); i += 2 {
+			if i+1 < len(args) {
+				attrs = append(attrs, slog.Any(fmt.Sprint(args[i]), args[i+1]))
+			}
+		}
+
+		var pc [1]uintptr
+		if reportCaller {
+			if runtime.Callers(callerSkip, pc[:]) > 0 {
+				frame, _ := runtime.CallersFrames(pc[:]).Next()
+				attrs = append(attrs, slog.String("caller", fmt.Sprintf("%s:%d", frame.File, frame.Line)))
+			}
+		}
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		record := slog.NewRecord(time.Now(), level, msg, pc[0])
+		record.AddAttrs(attrs...)
+		_ = slogger.Handler().Handle(ctx, record)
 	}
 
-	if reportCaller {
-		_, file, line, ok := runtime.Caller(skipStackFrames)
-		if ok {
-			attrs = append(attrs, slog.String("caller", fmt.Sprintf("%s:%d", file, line)))
-		}
-	}
-
-	slogger.LogAttrs(ctx, level, msg, attrs...)
-
+	// Filtering a message must never suppress process termination or panic.
 	if level == PanicLevel {
 		panic(msg)
 	} else if level == FatalLevel {
@@ -259,31 +197,31 @@ func (l *Logger) log(ctx context.Context, level LogLevel, msg string, args ...in
 // Helper methods for each log level
 
 func (l *Logger) Trace(ctx context.Context, msg string, args ...interface{}) {
-	l.log(ctx, TraceLevel, msg, args...)
+	l.log(ctx, TraceLevel, 3, msg, args...)
 }
 
 func (l *Logger) Debug(ctx context.Context, msg string, args ...interface{}) {
-	l.log(ctx, DebugLevel, msg, args...)
+	l.log(ctx, DebugLevel, 3, msg, args...)
 }
 
 func (l *Logger) Info(ctx context.Context, msg string, args ...interface{}) {
-	l.log(ctx, InfoLevel, msg, args...)
+	l.log(ctx, InfoLevel, 3, msg, args...)
 }
 
 func (l *Logger) Warn(ctx context.Context, msg string, args ...interface{}) {
-	l.log(ctx, WarnLevel, msg, args...)
+	l.log(ctx, WarnLevel, 3, msg, args...)
 }
 
 func (l *Logger) Error(ctx context.Context, msg string, args ...interface{}) {
-	l.log(ctx, ErrorLevel, msg, args...)
+	l.log(ctx, ErrorLevel, 3, msg, args...)
 }
 
 func (l *Logger) Fatal(ctx context.Context, msg string, args ...interface{}) {
-	l.log(ctx, FatalLevel, msg, args...)
+	l.log(ctx, FatalLevel, 3, msg, args...)
 }
 
 func (l *Logger) Panic(ctx context.Context, msg string, args ...interface{}) {
-	l.log(ctx, PanicLevel, msg, args...)
+	l.log(ctx, PanicLevel, 3, msg, args...)
 }
 
 func (l *Logger) Tracef(ctx context.Context, msg string, args ...interface{}) {
@@ -316,32 +254,16 @@ func (l *Logger) Panicf(ctx context.Context, msg string, args ...interface{}) {
 
 // Logf formats log messages, uses global logger
 //
-// Deprecated. Use l.Trace(), l.Debug(), l.Info(), l.Warn(), l.Error(), l.Fatal(), l.Panic() instead
+// Deprecated. Use the corresponding formatted method, such as Logger.Infof.
 func Logf(ll LogLevel, format string, args ...interface{}) {
-	l := GetLogger()
-	switch ll {
-	case PanicLevel:
-		l.Panicf(context.TODO(), format, args...)
-	case FatalLevel:
-		l.Fatalf(context.TODO(), format, args...)
-	case ErrorLevel:
-		l.Errorf(context.TODO(), format, args...)
-	case WarnLevel:
-		l.Warnf(context.TODO(), format, args...)
-	case InfoLevel:
-		l.Infof(context.TODO(), format, args...)
-	case DebugLevel:
-		l.Debugf(context.TODO(), format, args...)
-	case TraceLevel:
-		l.Tracef(context.TODO(), format, args...)
-	}
+	GetLogger().logf(context.Background(), ll, format, args...)
 }
 
 // Logln formats log messages and adds a newline separator.
 //
-// Deprecated. Use l.Trace(), l.Debug(), l.Info(), l.Warn(), l.Error(), l.Fatal(), l.Panic() instead
+// Deprecated. Use the corresponding formatted method, such as Logger.Infof.
 func Logln(ll LogLevel, format string, args ...interface{}) {
-	Logf(ll, format, args...)
+	GetLogger().logf(context.Background(), ll, format, args...)
 }
 
 // levelToString converts a slog.Level to a human-readable string representation

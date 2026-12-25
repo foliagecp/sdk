@@ -793,7 +793,7 @@ func retryStartupJS(ctx context.Context, what string, op func() error) error {
 
 // createStreams ensures that the necessary NATS streams exist.
 func (r *Runtime) createStreams(ctx context.Context) error {
-	logger := lg.NewLogger(lg.Options{ReportCaller: true, Level: lg.InfoLevel})
+	logger := lg.GetLogger()
 	var existingStreams []string
 
 	streamInfoCh := r.js.StreamsInfo(nats.Context(ctx))

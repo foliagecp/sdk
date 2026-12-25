@@ -80,7 +80,7 @@ func runKeyMutexTests(ctx context.Context, t *testing.T, runtime *statefun.Runti
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			lg := logger.GetLogger()
-			lg.Debug(ctx, ">>> Starting test: %s", tt.name)
+			lg.Debugf(ctx, ">>> Starting test: %s", tt.name)
 
 			var wg sync.WaitGroup
 			for i := 0; i < tt.workersCount; i++ {
@@ -94,7 +94,7 @@ func runKeyMutexTests(ctx context.Context, t *testing.T, runtime *statefun.Runti
 							t.Errorf("Worker %d: KeyMutexLock failed: %v", workerID, err)
 							return
 						}
-						lg.Trace(ctx, "Worker %d acquired lock on %s", workerID, lockKey)
+						lg.Tracef(ctx, "Worker %d acquired lock on %s", workerID, lockKey)
 
 						time.Sleep(time.Duration(tt.workTimeMs) * time.Millisecond)
 
@@ -103,14 +103,14 @@ func runKeyMutexTests(ctx context.Context, t *testing.T, runtime *statefun.Runti
 							t.Errorf("Worker %d: KeyMutexUnlock failed: %v", workerID, err)
 							return
 						}
-						lg.Trace(ctx, "Worker %d released lock on %s", workerID, lockKey)
+						lg.Tracef(ctx, "Worker %d released lock on %s", workerID, lockKey)
 
 						time.Sleep(time.Duration(tt.afterWorkTimeMs) * time.Millisecond)
 					}
 				}(i)
 			}
 			wg.Wait()
-			lg.Debug(ctx, "<<< Completed test: %s", tt.name)
+			lg.Debugf(ctx, "<<< Completed test: %s", tt.name)
 		})
 	}
 	return nil

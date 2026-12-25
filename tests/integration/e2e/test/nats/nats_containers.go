@@ -33,7 +33,7 @@ func CreateCluster(ctx context.Context, clusterName string, serverClusterQuantit
 	// CreateCluster a new docker network
 	nwr, err := network.New(ctx)
 	if err != nil {
-		lg.Fatal(ctx, "Failed to create network: %s\nIs the Docker runtime started?", err)
+		lg.Fatalf(ctx, "Failed to create network: %s\nIs the Docker runtime started?", err)
 		return nil, err
 	}
 
@@ -67,7 +67,7 @@ func CreateCluster(ctx context.Context, clusterName string, serverClusterQuantit
 		serverContainer, err := Run(ctx, natsImage, args...)
 
 		if err != nil {
-			lg.Fatal(ctx, "Failed to acquire serverContainer %d: %s", i, err)
+			lg.Fatalf(ctx, "Failed to acquire serverContainer %d: %s", i, err)
 		}
 		err = serverContainer.CopyToContainer(
 			ctx,
@@ -76,7 +76,7 @@ func CreateCluster(ctx context.Context, clusterName string, serverClusterQuantit
 			700,
 		)
 		if err != nil {
-			lg.Fatal(ctx, "Failed to copy config file %d: %s", i, err)
+			lg.Fatalf(ctx, "Failed to copy config file %d: %s", i, err)
 		}
 		servers = append(servers, serverContainer)
 	}
@@ -93,7 +93,7 @@ func CreateCluster(ctx context.Context, clusterName string, serverClusterQuantit
 			WithArgument("config", "leaf.conf"),
 		)
 		if err != nil {
-			lg.Fatal(ctx, "Failed to start serverContainer %d: %s", i, err)
+			lg.Fatalf(ctx, "Failed to start serverContainer %d: %s", i, err)
 		}
 		err = leafContainer.CopyToContainer(
 			ctx,
@@ -102,7 +102,7 @@ func CreateCluster(ctx context.Context, clusterName string, serverClusterQuantit
 			700,
 		)
 		if err != nil {
-			lg.Panic(ctx, "Failed to copy config file %d: %s", i, err)
+			lg.Panicf(ctx, "Failed to copy config file %d: %s", i, err)
 		}
 		leaves = append(leaves, leafContainer)
 	}
