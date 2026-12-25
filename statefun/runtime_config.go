@@ -257,7 +257,7 @@ func (ro *RuntimeConfig) SetStreamMaxMessages(streamType StreamType, maxMessages
 	case StreamTypeKV:
 		ro.kvStreamMaxMsgs = maxMessages
 	case StreamTypeTrace:
-		ro.traceStreamMaxBytes = maxMessages
+		ro.traceStreamMaxMsgs = maxMessages
 	}
 
 	return ro
